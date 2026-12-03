@@ -47,6 +47,16 @@ HEDEF_FPS = 5 if PI_MI else 15   # Pi 3 yavas; bilgisayarda daha akici
 GORUNTU_GOSTER = True
 EN_FAZLA_KISI = 5
 ESLESME_MESAFESI = 1.0
+# ISKELET_MODU:
+#   "resim": her karede kisiler bastan aranir. Yan yana duran iki kisinin
+#            ikisi de bulunur (onerilen). Kare basina biraz daha yavas.
+#   "video": MediaPipe bir kez buldugu kisiyi izler, yeni kisiyi ancak
+#            izledigi kisinin uzaginda arar. Hizli, ama iki kisi yan yana
+#            gelince ikincisi kaybolur.
+ISKELET_MODU = "resim"
+ISKELET_YUMUSATMA = 0.6     # 1.0 = yumusatma yok; dusukse eklemler daha az titrer
+CIZIM_HAFIZA_SN = 0.4       # model bir kareyi kacirirsa iskelet bu kadar ekranda kalir
+TAKILMA_UYARI_SN = 3.0      # isleme bir adimda bu kadar takilirsa ekrana yazilir
 # Pi 3'te hafif "lite" model, bilgisayarda daha isabetli "full" model.
 MODEL_TURU = "lite" if PI_MI else "full"
 MODEL_DOSYASI = os.path.join(
@@ -232,21 +242,58 @@ class Kamera:
                     raise RuntimeError(f"Pi kamerasi acilamadi: {hata}")
                 print(f"[KAMERA] picamera2 kullanilamadi ({hata}); OpenCV deneniyor.")
 
-        self.cap = cv2.VideoCapture(KAMERA_NO)
+        self.cap = None
+        if sys.platform.startswith("win"):
+            # Windows'ta varsayilan (MSMF) surucu bazi kameralarda saniyelerce
+            # takilabiliyor; DirectShow daha saglam. Acilmazsa varsayilana don.
+            self.cap = cv2.VideoCapture(KAMERA_NO, cv2.CAP_DSHOW)
+            if not self.cap.isOpened():
+                self.cap.release()
+                self.cap = None
+        if self.cap is None:
+            self.cap = cv2.VideoCapture(KAMERA_NO)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, GENISLIK)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, YUKSEKLIK)
+        self.cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if not self.cap.isOpened():
             raise RuntimeError(
                 "Kamera acilamadi. Kamera takili mi? KAMERA_NO dogru mu? "
                 "(Pi kamera modulu icin: sudo apt install python3-picamera2)")
         print(f"[KAMERA] OpenCV kamerasi (no={KAMERA_NO}) acildi.")
+        # Kamera ayri bir is parcaciginda surekli okunur, her zaman EN SON kare
+        # kullanilir. Isleme yavas kalsa da goruntu geriden gelmez.
+        self._kilit = threading.Condition()
+        self._son = None
+        self._sayac = 0
+        self._verilen = 0
+        self._hata = 0
+        self._calisiyor = True
+        self._okuyucu = threading.Thread(target=self._oku_dongu, daemon=True)
+        self._okuyucu.start()
 
-    def oku(self):
+    def _oku_dongu(self):
+        while self._calisiyor:
+            basarili, kare = self.cap.read()
+            with self._kilit:
+                if basarili and kare is not None:
+                    self._son, self._hata = kare, 0
+                    self._sayac += 1
+                else:
+                    self._hata += 1
+                self._kilit.notify_all()
+            if not basarili:
+                time.sleep(0.05)
+
+    def oku(self, bekle_sn=1.0):
         if self.pi is not None:
             return self.pi.capture_array().copy()
-        basarili, kare = self.cap.read()
-        if not basarili:
-            return None
+        with self._kilit:
+            self._kilit.wait_for(
+                lambda: self._sayac != self._verilen or not self._calisiyor, bekle_sn)
+            if self._sayac == self._verilen:
+                return None  # yeni kare gelmedi
+            self._verilen = self._sayac
+            kare = self._son
         if kare.shape[1] != GENISLIK or kare.shape[0] != YUKSEKLIK:
             kare = cv2.resize(kare, (GENISLIK, YUKSEKLIK))
         return kare
@@ -256,6 +303,10 @@ class Kamera:
             self.pi.stop()
             self.pi.close()
         if self.cap is not None:
+            self._calisiyor = False
+            with self._kilit:
+                self._kilit.notify_all()
+            self._okuyucu.join(2)
             self.cap.release()
 
 
@@ -604,6 +655,29 @@ class DusmeTakipcisi:
         return self.durum, olay, bilgi
 
 
+def _yumusat_noktalar(yeni, eski, a, sinir):
+    sonuc = {}
+    for i, (x, y) in yeni.items():
+        e = eski.get(i)
+        if e is not None and abs(x - e[0]) + abs(y - e[1]) <= sinir:
+            sonuc[i] = (a * x + (1 - a) * e[0], a * y + (1 - a) * e[1])
+        else:
+            sonuc[i] = (x, y)  # buyuk sicrama ya da yeni nokta: oldugu gibi
+    return sonuc
+
+
+def yumusat(kisi, onceki, gecen_sn):
+    """Her karede bastan arama ("resim" modu) eklemleri biraz titretir;
+    bir onceki kareyle harmanlayarak titremeyi azaltir. Hizli hareket
+    (dusme) yumusatilmaz, cunku buyuk sicramalar oldugu gibi gecer."""
+    a = ISKELET_YUMUSATMA
+    if onceki is None or a >= 1.0 or gecen_sn <= 0 or gecen_sn > 0.5:
+        return
+    sinir = 0.15 * max(kisi.boyut, onceki.boyut)
+    kisi.nokta = _yumusat_noktalar(kisi.nokta, onceki.nokta, a, sinir)
+    kisi.tum = _yumusat_noktalar(kisi.tum, onceki.tum, a, sinir)
+
+
 class Izleyici:
 
     def __init__(self):
@@ -667,6 +741,7 @@ class Izleyici:
                 _, olay, iz.bilgi = iz.guncelle(t, None)
             else:
                 kisi = kisiler[sira]
+                yumusat(kisi, iz.son_kisi, t - (iz.son_kisi_t or t))
                 iz.kisi = kisi
                 iz.son_kisi, iz.son_kisi_t = kisi, t
                 iz.merkez, iz.boyut = kisi.merkez, kisi.boyut
@@ -995,7 +1070,8 @@ class Arduino:
                 try:
                     if port is None:
                         raise OSError("Arduino portu bulunamadi")
-                    seri = self.serial.Serial(port, ARDUINO_HIZ, timeout=1)
+                    seri = self.serial.Serial(port, ARDUINO_HIZ, timeout=1,
+                                              write_timeout=1)
                     with self.kilit:
                         self.seri = seri
                     print(f"[ARDUINO] Baglandi: {port}")
@@ -1130,14 +1206,18 @@ def iskelet_ciz(tuval, noktalar, cizgi_renk=ISKELET_RENGI, nokta_renk=(0, 0, 255
 DURUM_RENKLERI = {"NORMAL": (0, 255, 0), "SAYIYOR": (0, 165, 255), "ALARM": (0, 0, 255)}
 
 
-def canli_ciz(tuval, izleyici, k=1):
+def canli_ciz(tuval, izleyici, k=1, t=None):
     for iz in izleyici.izler.values():
-        if iz.kisi is None:
+        kisi = iz.kisi
+        if kisi is None and t is not None and iz.son_kisi is not None \
+                and t - iz.son_kisi_t <= CIZIM_HAFIZA_SN:
+            kisi = iz.son_kisi  # model bu kareyi kacirdi; iskelet yanip sonmesin
+        if kisi is None:
             continue
         renk = DURUM_RENKLERI[iz.durum]
-        iskelet_ciz(tuval, {i: (p[0] * k, p[1] * k) for i, p in iz.kisi.nokta.items()},
+        iskelet_ciz(tuval, {i: (p[0] * k, p[1] * k) for i, p in kisi.nokta.items()},
                     ISKELET_RENGI, renk)
-        x, y = iz.kisi.merkez
+        x, y = kisi.merkez
         yazi_yaz(tuval, f"#{iz.kimlik}", (int(x * k) + 6, int(y * k)), renk, 0.55)
 
 
@@ -1181,71 +1261,98 @@ def ekran_var_mi():
     return True
 
 
-def main():
-    model_hazirla()
-    goster = GORUNTU_GOSTER and ekran_var_mi()
+class Paylasim:
+    """Pencere (ana is parcacigi) ile isleme is parcacigi arasindaki ortak bilgi."""
 
-    try:
-        kamera = Kamera()
-    except RuntimeError as hata:
-        print("[HATA]", hata)
-        sys.exit(1)
+    def __init__(self):
+        self.kilit = threading.Lock()
+        self.dur = threading.Event()
+        self.tuval = None          # pencerede gosterilecek son resim
+        self.kanit = None          # yeni alarm resmi (ayri pencerede gosterilir)
+        self.arka_sifirla = False  # pencerede "k" tusuna basildi
+        self.adim = "baslatiliyor"
+        self.adim_basi = time.monotonic()
 
-    izleyici = Izleyici()
-    arka_plan = ArkaPlan(GENISLIK, YUKSEKLIK) if ARKA_PLAN_KULLAN else None
-    print(f"[AYAR] {'Raspberry Pi' if PI_MI else 'Bilgisayar'}: "
-          f"model={MODEL_TURU}, hedef {HEDEF_FPS} kare/sn")
+    def adim_ayarla(self, ad):
+        self.adim, self.adim_basi = ad, time.monotonic()
+
+
+def isleme_dongusu(p, goster):
+    """Kamera + iskelet + dusme kontrolu + MQTT + Arduino. Ayri is parcaciginda
+    calisir; burada bir sey yavaslasa bile pencere donmaz."""
     global MQTT
-    MQTT = MqttBaglanti() if MQTT_KULLAN else None
-    komutlar = KomutDinleyici(MQTT)
-    arduino = Arduino() if ARDUINO_KULLAN else None
-    arka_sifirla_iste = False
-    arduinoya_dusme = None  # Arduino'ya en son bildirilen dusme durumu
-    son_ping = 0.0
-    secenekler = vision.PoseLandmarkerOptions(
-        base_options=mp_python.BaseOptions(model_asset_path=MODEL_DOSYASI),
-        running_mode=vision.RunningMode.VIDEO,
-        num_poses=EN_FAZLA_KISI,
-        min_pose_detection_confidence=0.5,
-        min_pose_presence_confidence=0.5,
-        min_tracking_confidence=0.5,
-        output_segmentation_masks=SILUET_KULLAN,
-    )
-
-    kare_suresi = 1.0 / HEDEF_FPS
-    okuma_hatasi = 0
-    rapor_zamani = time.monotonic()
-    rapor_kare = 0
-
-    if goster:
-        cv2.namedWindow(PENCERE_ADI, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(PENCERE_ADI, 640, 480)
-
-    print(f"[BASLADI] En fazla {EN_FAZLA_KISI} kisi izlenecek. Cikmak icin Ctrl+C"
-          + (" (ya da pencerede q)." if goster else "."))
+    kamera = arduino = None
     try:
+        p.adim_ayarla("kamera acma")
+        try:
+            kamera = Kamera()
+        except RuntimeError as hata:
+            print("[HATA]", hata)
+            return
+
+        izleyici = Izleyici()
+        arka_plan = ArkaPlan(GENISLIK, YUKSEKLIK) if ARKA_PLAN_KULLAN else None
+        resim_modu = ISKELET_MODU != "video"
+        print(f"[AYAR] {'Raspberry Pi' if PI_MI else 'Bilgisayar'}: "
+              f"model={MODEL_TURU}, hedef {HEDEF_FPS} kare/sn, "
+              f"iskelet modu={'resim' if resim_modu else 'video'}")
+        p.adim_ayarla("MQTT")
+        MQTT = MqttBaglanti() if MQTT_KULLAN else None
+        komutlar = KomutDinleyici(MQTT)
+        arduino = Arduino() if ARDUINO_KULLAN else None
+        arka_sifirla_iste = False
+        arduinoya_dusme = None  # Arduino'ya en son bildirilen dusme durumu
+        son_ping = 0.0
+        secenekler = vision.PoseLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=MODEL_DOSYASI),
+            running_mode=(vision.RunningMode.IMAGE if resim_modu
+                          else vision.RunningMode.VIDEO),
+            num_poses=EN_FAZLA_KISI,
+            min_pose_detection_confidence=0.5,
+            min_pose_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+            output_segmentation_masks=SILUET_KULLAN,
+        )
+
+        kare_suresi = 1.0 / HEDEF_FPS
+        okuma_hatasi = 0
+        rapor_zamani = time.monotonic()
+        rapor_kare = 0
+
+        p.adim_ayarla("model yukleme")
         with vision.PoseLandmarker.create_from_options(secenekler) as iskelet_bulucu:
-            while True:
+            print(f"[BASLADI] En fazla {EN_FAZLA_KISI} kisi izlenecek. Cikmak icin Ctrl+C"
+                  + (" (ya da pencerede q)." if goster else "."))
+            while not p.dur.is_set():
                 dongu_basi = time.monotonic()
 
+                p.adim_ayarla("kamera okuma")
                 kare = kamera.oku()
                 if kare is None:
                     okuma_hatasi += 1
                     if okuma_hatasi >= 30:
                         print("[HATA] Kameradan goruntu alinamiyor, cikiliyor.")
                         break
-                    time.sleep(0.1)
+                    p.dur.wait(0.1)
                     continue
                 okuma_hatasi = 0
 
+                p.adim_ayarla("iskelet bulma (MediaPipe)")
                 rgb = cv2.cvtColor(kare, cv2.COLOR_BGR2RGB)
                 mp_goruntu = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                zaman_ms = int(time.monotonic() * 1000)
-                sonuc = iskelet_bulucu.detect_for_video(mp_goruntu, zaman_ms)
+                if resim_modu:
+                    sonuc = iskelet_bulucu.detect(mp_goruntu)
+                else:
+                    sonuc = iskelet_bulucu.detect_for_video(
+                        mp_goruntu, int(time.monotonic() * 1000))
 
+                p.adim_ayarla("dusme kontrolu")
                 t = time.monotonic()
                 kisiler = kisileri_al(sonuc, GENISLIK, YUKSEKLIK)
                 olaylar = izleyici.guncelle(t, kisiler)
+                with p.kilit:
+                    if p.arka_sifirla:
+                        arka_sifirla_iste, p.arka_sifirla = True, False
                 for komut in komutlar.al():
                     print("[KOMUT] Geldi:", komut)
                     if komut == "arka_plan_kaydet":
@@ -1277,6 +1384,7 @@ def main():
                         olay["istasyon"] = ISTASYON_ADI
                         olay["zaman"] = datetime.now().isoformat(timespec="seconds")
                         guvenli_gonder(olay)
+                p.adim_ayarla("arka plan")
                 if arka_plan is not None:
                     if arka_sifirla_iste:
                         arka_plan.sifirla_ve_yeniden_ogren()
@@ -1290,6 +1398,7 @@ def main():
                         print(f"[DURUM] #{iz.kimlik}: {iz.yazilan_durum} -> {iz.durum}")
                         iz.yazilan_durum = iz.durum
 
+                p.adim_ayarla("goruntu hazirlama")
                 gizle = gizlenecek_maske(t, kisiler, izleyici)
                 sahne = canli_sahne(kare, gizle, arka_plan)
 
@@ -1304,11 +1413,11 @@ def main():
                                 with open(os.path.join(KLASOR, "son_iskelet.jpg"), "wb") as f:
                                     f.write(jpeg)
                             if goster:
-                                cv2.namedWindow(KANIT_PENCERESI, cv2.WINDOW_NORMAL)
-                                cv2.resizeWindow(KANIT_PENCERESI, 640, 480)
-                                cv2.imshow(KANIT_PENCERESI, resim)
+                                with p.kilit:
+                                    p.kanit = resim  # pencereyi ana is parcacigi acar
                     guvenli_gonder(olay)
 
+                p.adim_ayarla("arduino")
                 if arduino is not None:
                     dusme_var = any(iz.durum == "ALARM" for iz in izleyici.izler.values())
                     if dusme_var != arduinoya_dusme:
@@ -1322,14 +1431,10 @@ def main():
                     # Canli pencere: canli oda goruntusu, insanlar silinmis + iskeletler.
                     k = 2  # 640x480'de ciz, yazilar net olsun
                     tuval = cv2.resize(sahne, (GENISLIK * k, YUKSEKLIK * k))
-                    canli_ciz(tuval, izleyici, k)
+                    canli_ciz(tuval, izleyici, k, t)
                     bilgi_yaz(tuval, izleyici, t, len(kisiler))
-                    cv2.imshow(PENCERE_ADI, tuval)
-                    tus = cv2.waitKey(1) & 0xFF
-                    if tus == ord("q"):
-                        break
-                    if tus == ord("k"):
-                        arka_sifirla_iste = True
+                    with p.kilit:
+                        p.tuval = tuval
 
                 rapor_kare += 1
                 if FPS_RAPOR_SN > 0 and t - rapor_zamani >= FPS_RAPOR_SN:
@@ -1337,18 +1442,88 @@ def main():
                           f"(son karede {len(kisiler)} kisi)")
                     rapor_zamani, rapor_kare = t, 0
 
+                p.adim_ayarla("bekleme")
                 kalan = kare_suresi - (time.monotonic() - dongu_basi)
                 if kalan > 0:
-                    time.sleep(kalan)
-
-    except KeyboardInterrupt:
-        print("\n[DURDU] Kullanici durdurdu.")
+                    p.dur.wait(kalan)
+    except Exception:
+        import traceback
+        print("[HATA] Isleme durdu:")
+        traceback.print_exc()
     finally:
-        kamera.kapat()
+        p.dur.set()
+        if kamera is not None:
+            kamera.kapat()
         if arduino is not None:
             arduino.kapat()
         if MQTT is not None:
             MQTT.kapat()
+
+
+def bekleme_resmi(metin):
+    resim = np.full((YUKSEKLIK * 2, GENISLIK * 2, 3), 40, dtype=np.uint8)
+    yazi_yaz(resim, metin, (20, YUKSEKLIK), (230, 230, 230), 0.7)
+    return resim
+
+
+def takilma_kontrol(p, uyarilan):
+    """Isleme bir adimda uzun sure takilirsa hangi adim oldugunu yazar."""
+    adim, basi = p.adim, p.adim_basi
+    sure = time.monotonic() - basi
+    if sure >= TAKILMA_UYARI_SN and adim != "bekleme" and uyarilan != (adim, basi):
+        print(f"[YAVAS] '{adim}' adimi {sure:.1f} sn'dir surmekte "
+              "(pencere yine de yanit vermeye devam eder).")
+        return (adim, basi)
+    return uyarilan
+
+
+def main():
+    model_hazirla()
+    goster = GORUNTU_GOSTER and ekran_var_mi()
+    p = Paylasim()
+    isci = threading.Thread(target=isleme_dongusu, args=(p, goster), daemon=True)
+    isci.start()
+
+    # ANA IS PARCACIGI: sadece pencere. cv2.waitKey her ~30 ms'de cagrilir, boylece
+    # Windows "Python yanit vermiyor" demez (pencere 5 sn mesaj almazsa der).
+    uyarilan = None
+    try:
+        if goster:
+            cv2.namedWindow(PENCERE_ADI, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(PENCERE_ADI, 640, 480)
+            bekleme = bekleme_resmi("Baslatiliyor (kamera ve model)...")
+            gosterilen = 0
+            while not p.dur.is_set():
+                with p.kilit:
+                    tuval, kanit, p.kanit = p.tuval, p.kanit, None
+                cv2.imshow(PENCERE_ADI, tuval if tuval is not None else bekleme)
+                if kanit is not None:
+                    cv2.namedWindow(KANIT_PENCERESI, cv2.WINDOW_NORMAL)
+                    cv2.resizeWindow(KANIT_PENCERESI, 640, 480)
+                    cv2.imshow(KANIT_PENCERESI, kanit)
+                tus = cv2.waitKey(30) & 0xFF
+                if tus == ord("q"):
+                    break
+                if tus == ord("k"):
+                    with p.kilit:
+                        p.arka_sifirla = True
+                gosterilen += 1
+                if gosterilen > 10:
+                    try:  # pencere X ile kapatildiysa cik
+                        if cv2.getWindowProperty(PENCERE_ADI, cv2.WND_PROP_VISIBLE) < 1:
+                            break
+                    except cv2.error:
+                        break
+                uyarilan = takilma_kontrol(p, uyarilan)
+        else:
+            while isci.is_alive():
+                isci.join(0.5)
+                uyarilan = takilma_kontrol(p, uyarilan)
+    except KeyboardInterrupt:
+        print("\n[DURDU] Kullanici durdurdu.")
+    finally:
+        p.dur.set()
+        isci.join(5)
         if goster:
             cv2.destroyAllWindows()
 
