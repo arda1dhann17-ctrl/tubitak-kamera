@@ -56,6 +56,8 @@ Ortam resmi istenirse sıfırlanıp baştan öğrenilir:
 
 Eşikler (`ANI_DUSUS_ORANI`, `GIZLI_BEKLEME_SN`, `UST_DIK_ACISI`) atölyede yapılacak denemelerle ayarlanmalıdır.
 
+**Birden fazla kişi:** `ISKELET_MODU = "resim"` iken kişiler her karede baştan aranır, böylece yan yana duran iki kişinin ikisi de bulunur. `"video"` modu biraz daha hızlıdır ama MediaPipe yakın duran ikinci kişiyi kaçırır. Pencere ayrı, görüntü işleme ayrı iş parçacığında çalışır; işleme yavaşlasa da pencere donmaz. Bir adım 3 sn'den uzun sürerse ekrana `[YAVAS]` satırıyla hangi adım olduğu yazılır.
+
 ## MQTT konuları
 
 `<istasyon>` yerine `ISTASYON_ADI` yazılır (varsayılan değeri `atolye-1`). Bütün mesajlar JSON biçimindedir.
