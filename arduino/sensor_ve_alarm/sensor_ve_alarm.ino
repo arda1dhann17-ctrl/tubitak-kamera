@@ -32,7 +32,8 @@ const int DUMAN_PIN = A1;      // duman sensoru (orn. MQ-2) analog cikisi
 const int BUZZER_PIN = 8;
 const int KIRMIZI_PIN = 9;     // RGB LED (PWM pinleri)
 const int YESIL_PIN = 10;
-const int MAVI_PIN = 11;
+const int MAVI_PIN = 11;       // Not: pasif buzzer (tone) Uno'da 3 ve 11 pinlerinin PWM'ini
+                               // bozar. Pasif buzzer kullanirsaniz maviyi 6. pine alin.
 const int BUTON_PIN = 2;       // acil durum butonu: bir ucu D2, diger ucu GND
 const unsigned long BUTON_IPTAL_MS = 3000UL;
 
@@ -76,6 +77,9 @@ unsigned long sonPiMesaji = 0;
 unsigned long susturmaBitis = 0;
 bool susturuldu = false;
 bool piHicKonusmadi = true;
+unsigned long acilisZamani = 0;
+bool isinmaBitti = false;      // millis() 49,7 gunde basa doner; isinma bir kez yapilir
+bool buzzerAcik = false;
 
 char gelen[32];
 int gelenUzunluk = 0;
@@ -93,6 +97,9 @@ void renkYaz(int r, int g, int b) {
 }
 
 void buzzerYaz(bool acik) {
+  // Sadece degisince yaz: tone() her dongude yeniden cagrilinca pasif buzzer cizirdar.
+  if (acik == buzzerAcik) return;
+  buzzerAcik = acik;
   if (AKTIF_BUZZER) {
     digitalWrite(BUZZER_PIN, acik ? HIGH : LOW);
   } else if (acik) {
@@ -194,7 +201,7 @@ void butonOku(unsigned long simdi) {
 }
 
 void cikislariGuncelle(unsigned long simdi) {
-  bool isiniyor = simdi < ISINMA_MS;
+  bool isiniyor = !isinmaBitti;
   bool piYok = !piHicKonusmadi && (simdi - sonPiMesaji > PI_ZAMAN_ASIMI_MS);
   if (susturuldu && (long)(simdi - susturmaBitis) >= 0) susturuldu = false;
 
@@ -232,8 +239,10 @@ void setup() {
   pinMode(YESIL_PIN, OUTPUT);
   pinMode(MAVI_PIN, OUTPUT);
   pinMode(BUTON_PIN, INPUT_PULLUP);
+  buzzerAcik = true;  // ilk yazmada mutlaka kapatilsin
   buzzerYaz(false);
   renkYaz(0, 0, 255);
+  acilisZamani = millis();
   Serial.begin(9600);
   Serial.println("HAZIR");
 }
@@ -242,6 +251,8 @@ void loop() {
   unsigned long simdi = millis();
   seriOku(simdi);
   butonOku(simdi);
+
+  if (!isinmaBitti && simdi - acilisZamani >= ISINMA_MS) isinmaBitti = true;
 
   if (simdi - sonOkuma >= OKUMA_ARALIGI_MS) {
     sonOkuma = simdi;
@@ -252,7 +263,7 @@ void loop() {
     gazDeger = ortalama(gazOkumalar);
     dumanDeger = ortalama(dumanOkumalar);
 
-    if (simdi >= ISINMA_MS) {
+    if (isinmaBitti) {
       alarmKontrol("gaz", gazDeger, GAZ_ESIK, gazSayac, gazAlarm);
       alarmKontrol("duman", dumanDeger, DUMAN_ESIK, dumanSayac, dumanAlarm);
     }
@@ -260,9 +271,9 @@ void loop() {
 
   if (simdi - sonOlcumGonderme >= OLCUM_GONDERME_MS) {
     sonOlcumGonderme = simdi;
-    if (simdi < ISINMA_MS) {
+    if (!isinmaBitti) {
       Serial.print("ISINIYOR kalan=");
-      Serial.println((ISINMA_MS - simdi) / 1000);
+      Serial.println((ISINMA_MS - (simdi - acilisZamani)) / 1000);
     } else {
       Serial.print("OLCUM gaz=");
       Serial.print(gazDeger);

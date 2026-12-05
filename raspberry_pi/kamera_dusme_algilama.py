@@ -7,6 +7,9 @@
 #  Ne yapar: Kameradan iskelet cikarir (MediaPipe), dusmeyi ve gorus
 #  disina dusmeyi algilar, alarm resmini (atolye + iskelet) MQTT ile
 #  uygulamaya yollar, Arduino'ya seri porttan haber verir.
+#  Kamera: tavanda, dik asagi bakar (KAMERA_YERI = "tavan"). Dizustu
+#  webcam ile yandan denerken KAMERA_YERI = "yan" yapin.
+#  Testler (kamera gerekmez): python3 -m unittest discover -s testler
 #  Nerede calisir: Raspberry Pi 3 (ya da deneme icin bilgisayar).
 #  Calistirma: python3 kamera_dusme_algilama.py
 #  Arduino tarafi: arduino/sensor_ve_alarm/sensor_ve_alarm.ino
@@ -64,6 +67,34 @@ MODEL_DOSYASI = os.path.join(
 MODEL_ADRESI = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
                 f"pose_landmarker_{MODEL_TURU}/float16/1/pose_landmarker_{MODEL_TURU}.task")
 MIN_GORUNURLUK = 0.5
+# --- Kamera yeri ---
+# "tavan": kamera tavanda, DIK ASAGI bakiyor (projedeki gercek yerlesim, kutu tavanda).
+#          Yukaridan ayakta duran insan kucuk bir leke gibi gorunur (bas, omuz,
+#          kalca ust uste); yatan insan ise boydan boya gorunur. Algoritma buna
+#          gore calisir: govde ve bacaklar zeminde uzanmis mi, omuzlar alcaldi mi.
+# "yan"  : kamera insan boyunda, yandan bakiyor (or. dizustu webcam ile deneme).
+KAMERA_YERI = "tavan"
+TAVAN_YUKSEKLIGI_M = 3.0      # kameranin zeminden yuksekligi (metre), yerinde olcun
+GORUNTU_MERKEZI = (0.5, 0.5)  # kameranin tam altindaki nokta (goruntu genisligi/boyu orani)
+# Ayakta ortalama bir yetiskinde eklemlerin zeminden yuksekligi (metre).
+EKLEM_YUKSEKLIGI = {"omuz": 1.42, "kalca": 0.95, "diz": 0.50, "ayak": 0.08}
+TAVAN_GOVDE_ESIGI = 0.7       # omuz, kalcanin ustunden (omuz genisligi x bu) kaymissa govde yatay
+TAVAN_BACAK_ESIGI = 1.3       # ayak bilegi, kalcanin altindan (omuz genisligi x bu) uzaksa bacak yerde
+TAVAN_DIZ_ESIGI = 0.75        # ayak bilegi gorunmuyorsa diz icin ayni esik
+# Alcalma = omuz genisligi / ayaktaki omuz genisligi. Kisi alcaldikca kameradan
+# uzaklasir, omuzlari kucuk gorunur. 3 m tavanda: ayakta 1.0, sandalyede ~0.77,
+# comelince ~0.69, yerde oturunca ~0.65, yerde yatinca ~0.55 (yan yatista daha az).
+# "otomatik": esikler TAVAN_YUKSEKLIGI_M'den hesaplanir (yatma ile yerde oturma arasi,
+# yerde oturma ile sandalye arasi).
+TAVAN_ALCAK_ORANI = "otomatik"  # bunun altindaysa kisi yerde yatiyor
+TAVAN_DIK_ORANI = "otomatik"    # kalca gorunmese de bunun ustundeyse kisi dik
+TAVAN_ANI_ALCALMA = 0.75      # 1 sn icinde omuz genisligi bu orana inerse "ani dusus"
+TAVAN_ANI_DEVRILME = 0.4      # 1 sn icinde "govde" bu kadar artarsa (hizla devrildi) "ani dusus"
+TAVAN_REF_SN = 30.0           # "ayaktaki omuz genisligi" son 30 sn'deki dik karelerden alinir
+# Kapi gibi cikis yerleri (goruntu orani: x0, y0, x1, y1). Kisi burada kaybolursa
+# odadan cikmis sayilir, alarm verilmez. Cerceve kenarlari zaten cikis sayilir.
+# Ornek: kapi goruntunun sag ortasindaysa [(0.85, 0.35, 1.0, 0.65)]
+CIKIS_BOLGELERI = []
 YATIS_ACISI = 50
 YATIS_EN_BOY = 1.0
 YATIS_DIK_ORANI = 0.6      # bas, kalcanin (govde boyu x bu oran)dan fazla yukaridaysa yatmiyor
@@ -73,7 +104,14 @@ YATIS_MIN_ORNEK = 3
 HAREKET_PENCERESI = 1.0
 HAREKET_ESIGI = 0.04
 BEKLEME_SANIYESI = 5
+# Ani bir dususten hemen sonra yere yatip kipirdamayan kisi icin bekleme daha
+# kisa (dusus + kipirdamama guclu bir isaret). Hedef: dusmeden sonra 3 sn icinde
+# alarm. Yavasca kendisi uzanan kisi (or. makinenin altina giren) icin
+# BEKLEME_SANIYESI gecerlidir.
+DUSUS_SONRASI_BEKLEME_SN = 1.0
+DUSUS_SONRASI_PENCERE_SN = 3.0  # ani dusus, yatmadan en fazla bu kadar once olmali
 IPTAL_TEYIT_SN = 1.0
+KISA_KAYIP_SN = 1.0         # kisi bu kadar kisa sure gorunmezse sayac devam eder
 KAYIP_TOLERANS_SN = 2.0
 ALARM_KAYIP_TOLERANS_SN = 300.0  # alarmdaki kisi gorunmese de alarm 5 dk surer
 # --- Gorus disina dusme (masa/tezgah arkasi) ---
@@ -87,7 +125,14 @@ GIZLI_PENCERE_SN = 3.0     # ani dusus ile kaybolma arasindaki en fazla sure
 GIZLI_BEKLEME_SN = 10.0    # bu kadar gorunmezse alarm
 GENIS_ESLESME = 2.5        # supheli kisi kaybolunca yakininda gorunen kisi ayni sayilir
 UST_DIK_ACISI = 40         # bas-omuz cizgisi dikeye bu acidan yakinsa "dik oturuyor"
+# Kisi odanin ortasinda (kenar ya da kapi degil) hicbir dusme isareti olmadan
+# gozden kaybolursa (or. dolap/tezgah arkasina cok hizli dustu, kamera dususu
+# goremedi) bu kadar sn sonra "kisi_gorunmuyor" UYARISI gider. Bu alarm degildir:
+# buzzer calmaz, uygulamada uyari olarak gosterilir. 0 = kapali.
+# Kisinin normalde gozden kayboldugu yerler (raf arkasi) CIKIS_BOLGELERI'ne yazilabilir.
+KAYBOLMA_UYARI_SN = 30.0
 KENAR_PAYI = 0.08          # cerceve kenarina bu oranda yakin kaybolan kisi cikmis sayilir
+KENAR_HAFIZA_SN = 1.0
 KENAR_TEMAS_PAYI = 0.03    # vucudu cerceve kenarina degen kisi (yarisi disarida) icin de
 # GORUNTU: Ekranda ve alarm resminde CANLI kamera goruntusu kullanilir (koltuk
 # oynarsa oda da aninda oynar). Yalnizca insanin VUCUT SILUETI (yapay zekanin
@@ -129,7 +174,8 @@ ARKA_INSAN_PAYI = 0.10       # siluet yoksa iskelete eklenen pay (vucut boyunun 
 ARKA_KAYDET_SN = 600         # canli guncellenen ortam 10 dk'da bir diske yazilir
 
 # --- MQTT: broker (Mosquitto) Pi'nin kendisinde calisir, uygulama ona baglanir ---
-#   atolye/<istasyon>/dusme  : yerde_hareketsiz (iskelet resmiyle), kisi_kalkti
+#   atolye/<istasyon>/dusme  : yerde_hareketsiz, gorus_disi_dusme (iskelet resmiyle),
+#                              kisi_gorunmuyor (uyari), kisi_tekrar_goruldu, kisi_kalkti
 #   atolye/<istasyon>/gaz    : gaz_alarmi, duman_alarmi, gaz_temiz, duman_temiz
 #   atolye/<istasyon>/olcum  : sensor degerleri (son deger saklanir / retain)
 #   atolye/<istasyon>/durum  : cevrimici/cevrimdisi (retain), arka_plan_sifirlandi, arduino
@@ -153,6 +199,7 @@ FPS_RAPOR_SN = 10
 OLAY_KONULARI = {
     "yerde_hareketsiz": "dusme", "kisi_kalkti": "dusme", "gorus_disi_dusme": "dusme",
     "acil_buton": "dusme", "acil_buton_iptal": "dusme", "alarm_kapatildi": "dusme",
+    "kisi_gorunmuyor": "dusme", "kisi_tekrar_goruldu": "dusme",
     "gaz_alarmi": "gaz", "duman_alarmi": "gaz", "gaz_temiz": "gaz", "duman_temiz": "gaz",
     "olcum": "olcum",
 }
@@ -341,8 +388,17 @@ def durus_olc(noktalar):
     return aci, en_boy, boyut, dik_oran
 
 
-def kenara_degiyor(noktalar):
-    """Vucudun bir kismi cerceve disinda mi? (kisi kadrajdan cikiyor/cikmis)"""
+def kenara_degiyor(noktalar, tum=None):
+    """Vucudun bir kismi cerceve disinda mi? (kisi kadrajdan cikiyor/cikmis)
+    tum: gorunurlugu dusuk noktalar da dahil. MediaPipe kadraj disindaki eklemi
+    de tahmin eder (koordinati 0-1 disinda, gorunurlugu dusuk). Tavan kamerasinda
+    kisi kenardan cikarken once BASI kadrajdan cikar; bunu ancak tum ile gorebiliriz."""
+    if tum:
+        disarida = sum(1 for i, (x, y) in tum.items()
+                       if i not in (noktalar or {}) and i in HAREKET_NOKTALARI
+                       and not (0 <= x < GENISLIK and 0 <= y < YUKSEKLIK))
+        if disarida >= 2:
+            return True
     if not noktalar:
         return False
     xler = [p[0] for p in noktalar.values()]
@@ -362,6 +418,112 @@ def ust_govde_dik(noktalar):
     if yukari <= 0:
         return False
     return math.degrees(math.atan2(abs(bx - omuz[0]), yukari)) < UST_DIK_ACISI
+
+
+# ------------------------- TAVAN KAMERASI -------------------------
+# Tavandan dik bakan kamerada yuksekteki nokta goruntu merkezinden daha uzakta
+# gorunur (perspektif). Ayakta duran birinin omzu, kalcasinin tam ustundedir ama
+# goruntuda merkezden disa dogru biraz kaymis gorunur. dikey_sapma() bu beklenen
+# kaymayi hesaba katar: omuz kalcanin ustundeyse ~0, kisi yatiyorsa govde boyu kadar.
+
+def dikey_sapma(ust, ust_z, alt, alt_z):
+    """'ust' eklem 'alt' eklemin tam ustunde olsaydi goruntude nerede olurdu?
+    Gercek konumla bu tahmin arasindaki uzaklik (piksel)."""
+    cx, cy = GORUNTU_MERKEZI[0] * GENISLIK, GORUNTU_MERKEZI[1] * YUKSEKLIK
+    H = TAVAN_YUKSEKLIGI_M
+    k = (H - alt_z) / max(H - ust_z, 0.3)
+    return math.hypot(ust[0] - (cx + (alt[0] - cx) * k), ust[1] - (cy + (alt[1] - cy) * k))
+
+
+def omuz_genisligi(noktalar):
+    """Yukaridan omuz genisligi (piksel). Kisi alcaldikca kameradan uzaklasir,
+    omuzlari kuculur: ayakta ~1, yerde yatarken ~0.55 (3 m tavanda)."""
+    if SOL_OMUZ in noktalar and SAG_OMUZ in noktalar:
+        return math.dist(noktalar[SOL_OMUZ], noktalar[SAG_OMUZ])
+    if SOL_KALCA in noktalar and SAG_KALCA in noktalar:
+        return 1.3 * math.dist(noktalar[SOL_KALCA], noktalar[SAG_KALCA])
+    return None
+
+
+def _alcalma_beklenen(omuz_z):
+    """Omuzlar omuz_z yuksekligindeyken beklenen alcalma orani."""
+    H = TAVAN_YUKSEKLIGI_M
+    return (H - EKLEM_YUKSEKLIGI["omuz"]) / max(H - omuz_z, 0.3)
+
+
+def tavan_esikleri():
+    """(alcak_esigi, dik_esigi). Yatarken omuzlar ~0.12 m, yerde otururken ~0.57 m,
+    sandalyede ~0.95 m yukseklikte."""
+    yat, otur, sandalye = (_alcalma_beklenen(0.12), _alcalma_beklenen(0.57),
+                           _alcalma_beklenen(0.95))
+    alcak = (yat + otur) / 2 if TAVAN_ALCAK_ORANI == "otomatik" else TAVAN_ALCAK_ORANI
+    dik = (otur + sandalye) / 2 if TAVAN_DIK_ORANI == "otomatik" else TAVAN_DIK_ORANI
+    return alcak, dik
+
+
+def tavan_durus_olc(noktalar, ref_genislik, genislik=None):
+    """Tavan kamerasi icin durus. ref_genislik: kisinin ayaktaki omuz genisligi
+    (bilinmiyorsa None). genislik: bu karedeki (yumusatilmis) omuz genisligi.
+    Dondurur: {"govde", "bacak", "alcalma", "yatiyor", "dik", "genislik"} ya da None."""
+    omuz = ortalama_nokta(noktalar, (SOL_OMUZ, SAG_OMUZ))
+    kalca = ortalama_nokta(noktalar, (SOL_KALCA, SAG_KALCA))
+    if omuz is None or kalca is None:
+        return None
+    w = genislik or omuz_genisligi(noktalar)
+    if w is None:
+        if not ref_genislik:
+            return None
+        w = 0.75 * ref_genislik
+    ref = max(ref_genislik or w, w)
+    olcek = max(w, 0.5 * ref, 2.0)  # yan yatista omuzlar ust uste gelir, cok kuculmesin
+    z = EKLEM_YUKSEKLIGI
+    govde = dikey_sapma(omuz, z["omuz"], kalca, z["kalca"]) / olcek
+    alcalma = w / ref
+    ayak = ortalama_nokta(noktalar, (27, 28))
+    diz = ortalama_nokta(noktalar, (25, 26))
+    if ayak is not None:
+        bacak = dikey_sapma(kalca, z["kalca"], ayak, z["ayak"]) / olcek / TAVAN_BACAK_ESIGI
+    elif diz is not None:
+        bacak = dikey_sapma(kalca, z["kalca"], diz, z["diz"]) / olcek / TAVAN_DIZ_ESIGI
+    else:
+        bacak = None  # bacaklar gorunmuyor (masa altinda vb.)
+    alcak_esigi, dik_esigi = tavan_esikleri()
+    govde_yatay = govde >= TAVAN_GOVDE_ESIGI
+    # 1) Govde yatay VE bacaklar zeminde uzanmis. Egilme ve comelmede govde yatay
+    #    olabilir ama bacaklar kalcanin altindadir.
+    # 2) Kisi kameradan bakinca merkezden disa dogru (isinsal) dusmusse, perspektif
+    #    govdeyi kisa gosterir; o zaman omuzlarin ne kadar alcaldigina bakilir.
+    #    Ayakta referansi bilinmiyorsa (ref_genislik None) bu kullanilmaz.
+    yatiyor = govde_yatay and bacak is not None and bacak >= 1.0
+    if not yatiyor and ref_genislik:
+        if alcalma <= 0.75 * alcak_esigi:
+            yatiyor = True  # cok alcak (or. yan yatis: omuzlar ust uste)
+        elif alcalma <= alcak_esigi:
+            # Yerde oturan kiside govde diktir (govde kucuk); isinsal yatista ~0.5.
+            yatiyor = govde >= 0.4 or bacak is None
+        elif alcalma <= (alcak_esigi + dik_esigi) / 2:
+            # Biraz alcalmis + govde kismen yatay + bacaklar uzanmis: yatiyor.
+            # (Yerde oturan kiside govde dik, comelen kiside omuzlar daha yuksek.)
+            yatiyor = govde >= 0.55 and bacak is not None and bacak >= 1.0
+    dik = (not govde_yatay) and alcalma >= dik_esigi
+    return {"govde": govde, "bacak": bacak, "alcalma": alcalma,
+            "yatiyor": yatiyor, "dik": dik, "genislik": w}
+
+
+def ust_govde_gizli_alt_govde_gorunur(noktalar):
+    """Tavandan bakinca bas en ustte, en gorunur yerdir. Bas ve omuzlar
+    gorunmuyor ama bacaklar gorunuyorsa kisinin ust govdesi bir seyin (masa,
+    tezgah) altindadir: kisi yere yakindir."""
+    ust = sum(1 for i in (BURUN, SOL_OMUZ, SAG_OMUZ) if i in noktalar)
+    alt = sum(1 for i in (SOL_KALCA, SAG_KALCA, 25, 26, 27, 28) if i in noktalar)
+    return ust == 0 and alt >= 2
+
+
+def cikis_bolgesinde(x, y):
+    for x0, y0, x1, y1 in CIKIS_BOLGELERI:
+        if x0 * GENISLIK <= x <= x1 * GENISLIK and y0 * YUKSEKLIK <= y <= y1 * YUKSEKLIK:
+            return True
+    return False
 
 
 class HareketOlcer:
@@ -445,7 +607,8 @@ def kisileri_al(sonuc, genislik, yukseklik):
 
 
 def bos_bilgi():
-    return {"aci": None, "en_boy": None, "hareket": None, "yatiyor": None, "gecen": None}
+    return {"aci": None, "en_boy": None, "hareket": None, "yatiyor": None, "gecen": None,
+            "govde": None, "bacak": None, "alcalma": None, "puan": None}
 
 
 class DusmeTakipcisi:
@@ -468,14 +631,25 @@ class DusmeTakipcisi:
         self.son_ani_dusus = None
         self.son_yatiyor = False
         self.kenarda = False
+        self.son_kenar_t = None
         self.gizli_basi = None
         self.alarm_turu = None
         self.son_kisi = None
         self.son_kisi_t = None
+        self.bekleme = BEKLEME_SANIYESI
+        self.genislik_gecmis = deque()  # (t, yumusatilmis omuz genisligi) - ani dusus icin
+        self.ham_genislik = deque(maxlen=3)
+        self.ham_genislik_t = None
+        self.ref_gecmis = deque()       # (t, omuz genisligi) dik durulan karelerden
+        self.govde_gecmis = deque()     # (t, govde) - hizla devrilme icin
+        self.alarm_kapali = False       # uygulamadan kapatildi; kisi kalkana kadar tekrar caldirma
+        self.kaybolma_basi = None       # odanin ortasinda gozden kayboldugu an
+        self.kaybolma_uyarildi = False
 
     @property
     def supheli(self):
-        return self.durum != "NORMAL" or self.gizli_basi is not None or self.son_yatiyor
+        return (self.durum != "NORMAL" or self.gizli_basi is not None or self.son_yatiyor
+                or self.kaybolma_basi is not None)
 
     def sifirla(self):
         self.durum = "NORMAL"
@@ -484,11 +658,32 @@ class DusmeTakipcisi:
         self.gizli_basi = None
         self.alarm_turu = None
 
+    def ref_genislik(self):
+        """Kisinin ayakta/dik oturur haldeki omuz genisligi (son TAVAN_REF_SN)."""
+        if not self.ref_gecmis:
+            return None
+        # En buyuk deger degil: titreme yuzunden en buyuk deger hep biraz fazla cikar.
+        degerler = sorted(w for _, w in self.ref_gecmis)
+        return degerler[int(0.75 * (len(degerler) - 1))]
+
+    def _alarm(self, tur, t, basi):
+        if self.alarm_kapali:
+            return None  # yardim geldi, alarm kapatildi; kisi kalkinca yeniden etkin
+        self.durum = "ALARM"
+        self.alarm_turu = tur
+        self.sayac_basi = basi
+        self.iptal_basi = None
+        return self.olay_olustur(tur, t)
+
     def kayip_mi(self, t):
         if self.durum == "ALARM":
             tolerans = ALARM_KAYIP_TOLERANS_SN
         elif self.gizli_basi is not None:
             tolerans = GIZLI_BEKLEME_SN + 5.0
+        elif self.kaybolma_uyarildi:
+            tolerans = ALARM_KAYIP_TOLERANS_SN
+        elif self.kaybolma_basi is not None:
+            tolerans = KAYBOLMA_UYARI_SN + 5.0
         else:
             tolerans = KAYIP_TOLERANS_SN
         return self.son_gorulen is None or (t - self.son_gorulen) > tolerans
@@ -539,16 +734,39 @@ class DusmeTakipcisi:
                 print(f"[DUSUS] #{self.kimlik}: ani dusus algilandi")
             self.son_ani_dusus = t
 
+    def _tavan_dusus_izle(self, t, noktalar):
+        """Tavandan: kisi hizla alcalinca omuzlari kameradan uzaklasir, kuculur."""
+        px, py = KENAR_TEMAS_PAYI * GENISLIK, KENAR_TEMAS_PAYI * YUKSEKLIK
+        if not all(i in noktalar and px <= noktalar[i][0] <= GENISLIK - px
+                   and py <= noktalar[i][1] <= YUKSEKLIK - py for i in (SOL_OMUZ, SAG_OMUZ)):
+            # Omuzlardan biri gorunmuyor ya da kenarda: genislik yanlis olculur
+            # (kisi kadrajdan cikarken "alcaldi" sanilmasin).
+            self.genislik_gecmis.clear()
+            return
+        yumusak = self._yumusak_genislik(noktalar)
+        self.genislik_gecmis.append((t, yumusak))
+        while self.genislik_gecmis and t - self.genislik_gecmis[0][0] > ANI_DUSUS_SN:
+            self.genislik_gecmis.popleft()
+        if len(self.genislik_gecmis) < 3:
+            return
+        en_buyuk = max(g for _, g in self.genislik_gecmis)
+        if yumusak <= TAVAN_ANI_ALCALMA * en_buyuk:
+            if self.son_ani_dusus is None or t - self.son_ani_dusus > ANI_DUSUS_SN:
+                print(f"[DUSUS] #{self.kimlik}: ani alcalma algilandi")
+            self.son_ani_dusus = t
+
     def _merkez_kenarda(self):
         if self.merkez is None:
             return False
         x, y = self.merkez
         px, py = KENAR_PAYI * GENISLIK, KENAR_PAYI * YUKSEKLIK
-        return x < px or x > GENISLIK - px or y < py or y > YUKSEKLIK - py
+        return (x < px or x > GENISLIK - px or y < py or y > YUKSEKLIK - py
+                or cikis_bolgesinde(x, y))
 
     def _kalkti(self, t, dusus_unut=False):
         """Kisi kalkmis gorunuyor: sayac iptal, alarm ise teyitten sonra kapanir."""
         self.son_yatiyor = False
+        self.alarm_kapali = False
         if dusus_unut:
             self.son_ani_dusus = None
         if self.gizli_basi is not None and self.durum != "ALARM":
@@ -566,12 +784,46 @@ class DusmeTakipcisi:
                 return olay
         return None
 
+    def _dik_gorunuyor(self, noktalar):
+        """Kalca gorunmese de kisinin dik (ayakta/oturuyor) oldugu anlasiliyor mu?"""
+        if KAMERA_YERI != "tavan":
+            return ust_govde_dik(noktalar)
+        ref = self.ref_genislik()
+        if not ref or SOL_OMUZ not in noktalar or SAG_OMUZ not in noktalar:
+            return False
+        if self.son_ani_dusus is not None and self.son_gorulen - self.son_ani_dusus <= 1.5:
+            return False  # dusmenin ortasinda: omuzlar henuz tam alcalmamis olabilir
+        return self._yumusak_genislik(noktalar) >= tavan_esikleri()[1] * ref
+
+    def _yumusak_genislik(self, noktalar):
+        """Bu karedeki omuz genisligi, son 3 karenin ortancasi (titreme azalsin)."""
+        if self.ham_genislik_t != self.son_gorulen:
+            w = omuz_genisligi(noktalar)
+            if w is not None:
+                self.ham_genislik.append(w)
+            self.ham_genislik_t = self.son_gorulen
+        if not self.ham_genislik:
+            return None
+        return sorted(self.ham_genislik)[len(self.ham_genislik) // 2]
+
     def _olculemiyor(self, t, noktalar=None):
         """Kisi gorunmuyor ya da durusu olculemiyor (or. masa arkasinda)."""
-        if noktalar is not None and ust_govde_dik(noktalar):
+        if noktalar is not None and self._dik_gorunuyor(noktalar):
             return self._kalkti(t, dusus_unut=True)  # sadece ust govde gorunuyor ama dik
         if self.durum == "ALARM":
             return None
+        if self.kenarda and self.gizli_basi is not None and self.son_ani_dusus is None:
+            # Bacaklari gorunurken kadraj kenarina ulasti: odadan cikiyor.
+            print(f"[DUSUS] #{self.kimlik}: kenardan cikiyor, bekleme iptal")
+            self.gizli_basi = None
+            self.son_yatiyor = False
+        if KAMERA_YERI == "tavan" and noktalar:
+            if ust_govde_gizli_alt_govde_gorunur(noktalar) and not self.kenarda:
+                self.son_yatiyor = True  # bas/omuz masa altinda, bacaklar disarida
+            if self.gizli_basi is not None and self.boyut:
+                hareket = self.olcer.olc(t, noktalar, self.boyut)
+                if hareket is not None and hareket >= 2 * HAREKET_ESIGI:
+                    self.gizli_basi = t  # gorunen bacaklari kipirdiyor: bilinci yerinde
         if self.durum == "SAYIYOR":
             # Yatarken durusu olculemez oldu: sayac durur, gorus disi beklemeye gecer.
             self.durum = "NORMAL"
@@ -588,14 +840,27 @@ class DusmeTakipcisi:
                       f"{GIZLI_BEKLEME_SN:.0f} sn bekleniyor")
             return None
         if t - self.gizli_basi >= GIZLI_BEKLEME_SN:
-            self.durum = "ALARM"
-            self.alarm_turu = "gorus_disi_dusme"
-            self.sayac_basi = self.gizli_basi
-            self.iptal_basi = None
-            return self.olay_olustur("gorus_disi_dusme", t)
+            return self._alarm("gorus_disi_dusme", t, self.gizli_basi)
         return None
 
-    def guncelle(self, t, noktalar):
+    def _kaybolma_kontrol(self, t):
+        """Kisi hic gorunmuyor, dusme isareti de yok. Kenardan/kapidan cikmadiysa
+        KAYBOLMA_UYARI_SN sonra uyari ver (alarm degil)."""
+        if (KAYBOLMA_UYARI_SN <= 0 or self.durum == "ALARM" or self.gizli_basi is not None
+                or self.son_gorulen is None or self.kenarda or self._merkez_kenarda()):
+            return None
+        if self.kaybolma_basi is None:
+            self.kaybolma_basi = self.son_gorulen
+        if not self.kaybolma_uyarildi and t - self.kaybolma_basi >= KAYBOLMA_UYARI_SN:
+            self.kaybolma_uyarildi = True
+            print(f"[UYARI] #{self.kimlik}: {KAYBOLMA_UYARI_SN:.0f} sn'dir gorunmuyor "
+                  "(kenardan/kapidan cikmadi)")
+            olay = self.olay_olustur("kisi_gorunmuyor", t)
+            olay["gorunmeyen_sn"] = round(t - self.kaybolma_basi, 1)
+            return olay
+        return None
+
+    def guncelle(self, t, noktalar, tum=None):
         bilgi = bos_bilgi()
         olay = None
 
@@ -603,25 +868,66 @@ class DusmeTakipcisi:
             if self.kayip_mi(t):
                 self.sifirla()
                 return self.durum, olay, bilgi
+            if self.durum == "SAYIYOR" and t - self.son_gorulen <= KISA_KAYIP_SN:
+                # Model bir iki kare kacirdi: sayac durmasin (yoksa 5 sn'lik sayac
+                # her kacirilan karede bastan baslar ve alarm hic gelmeyebilir).
+                return self.durum, olay, bilgi
             olay = self._olculemiyor(t)
+            if olay is None:
+                olay = self._kaybolma_kontrol(t)
             return self.durum, olay, bilgi
+        if self.kaybolma_basi is not None:
+            self.kaybolma_basi = None
+            if self.kaybolma_uyarildi:
+                self.kaybolma_uyarildi = False
+                olay = self.olay_olustur("kisi_tekrar_goruldu", t)
         self.son_gorulen = t
-        self.kenarda = kenara_degiyor(noktalar)
-        if self.boyut is not None:
+        if kenara_degiyor(noktalar, tum):
+            self.son_kenar_t = t
+        # Kenar olcumu titrer; son 1 sn icinde kenara degdiyse kenarda say.
+        self.kenarda = self.son_kenar_t is not None and t - self.son_kenar_t <= KENAR_HAFIZA_SN
+        tavan = KAMERA_YERI == "tavan"
+        if tavan:
+            self._tavan_dusus_izle(t, noktalar)
+        elif self.boyut is not None:
             self._dusus_izle(t, noktalar, self.boyut)
 
         olcum = durus_olc(noktalar)
-        if olcum is None:
+        tavan_olcum = None
+        if olcum is not None and tavan:
+            tavan_olcum = tavan_durus_olc(noktalar, self.ref_genislik(),
+                                          self._yumusak_genislik(noktalar))
+        if olcum is None or (tavan and tavan_olcum is None):
             olay = self._olculemiyor(t, noktalar)
             return self.durum, olay, bilgi
         aci, en_boy, boyut, dik_oran = olcum
 
-        anlik = (aci >= YATIS_ACISI and en_boy >= YATIS_EN_BOY
-                 and dik_oran < YATIS_DIK_ORANI)
+        if tavan:
+            anlik = tavan_olcum["yatiyor"]
+            if tavan_olcum["dik"] or not self.ref_gecmis:
+                self.ref_gecmis.append((t, tavan_olcum["genislik"]))
+            while self.ref_gecmis and t - self.ref_gecmis[0][0] > TAVAN_REF_SN:
+                self.ref_gecmis.popleft()
+            # Hizla devrilme: masa altina dusen kisinin ust govdesi, omuzlari
+            # kuculmeden once gozden kaybolabilir; devrilmenin kendisi de isarettir.
+            self.govde_gecmis.append((t, tavan_olcum["govde"]))
+            while self.govde_gecmis and t - self.govde_gecmis[0][0] > ANI_DUSUS_SN:
+                self.govde_gecmis.popleft()
+            if (tavan_olcum["govde"] - min(g for _, g in self.govde_gecmis)
+                    >= TAVAN_ANI_DEVRILME and not self.kenarda):
+                if self.son_ani_dusus is None or t - self.son_ani_dusus > ANI_DUSUS_SN:
+                    print(f"[DUSUS] #{self.kimlik}: hizli devrilme algilandi")
+                self.son_ani_dusus = t
+            bilgi.update(govde=tavan_olcum["govde"], bacak=tavan_olcum["bacak"],
+                         alcalma=tavan_olcum["alcalma"], puan=tavan_olcum["govde"])
+        else:
+            anlik = (aci >= YATIS_ACISI and en_boy >= YATIS_EN_BOY
+                     and dik_oran < YATIS_DIK_ORANI)
+            bilgi.update(aci=aci, en_boy=en_boy, puan=aci / 45.0)
         karar = self._yatis_karari(t, anlik)
         hareket = self.olcer.olc(t, noktalar, boyut)
         hareketsiz = (hareket is None) or (hareket < HAREKET_ESIGI)
-        bilgi.update(aci=aci, en_boy=en_boy, hareket=hareket, yatiyor=(karar is True))
+        bilgi.update(hareket=hareket, yatiyor=(karar is True))
 
         if karar is False:
             olay = self._kalkti(t)
@@ -634,19 +940,22 @@ class DusmeTakipcisi:
                     self.durum = "SAYIYOR"
                     self.sayac_basi = t
                     self.iptal_basi = None
+                    ani = (self.son_ani_dusus is not None
+                           and t - self.son_ani_dusus <= DUSUS_SONRASI_PENCERE_SN)
+                    self.bekleme = DUSUS_SONRASI_BEKLEME_SN if ani else BEKLEME_SANIYESI
             elif self.durum == "SAYIYOR":
                 if hareketsiz:
                     self.iptal_basi = None
-                    if t - self.sayac_basi >= BEKLEME_SANIYESI:
-                        self.durum = "ALARM"
-                        self.alarm_turu = "yerde_hareketsiz"
-                        olay = self.olay_olustur("yerde_hareketsiz", t)
+                    if t - self.sayac_basi >= self.bekleme:
+                        olay = self._alarm("yerde_hareketsiz", t, self.sayac_basi)
                 else:
                     # Yerde hareket ediyor (bilinci yerinde): teyitten sonra sayac sifirlanir.
                     if self.iptal_basi is None:
                         self.iptal_basi = t
                     elif t - self.iptal_basi >= IPTAL_TEYIT_SN:
                         self.sifirla()
+                        self.bekleme = BEKLEME_SANIYESI  # kipirdadi: artik "ani dusus" sayilmaz
+                        self.son_ani_dusus = None
             elif self.durum == "ALARM":
                 self.iptal_basi = None
 
@@ -746,7 +1055,7 @@ class Izleyici:
                 iz.son_kisi, iz.son_kisi_t = kisi, t
                 iz.merkez, iz.boyut = kisi.merkez, kisi.boyut
                 iz.goruntu = (kisiler, sira)
-                _, olay, iz.bilgi = iz.guncelle(t, kisi.nokta)
+                _, olay, iz.bilgi = iz.guncelle(t, kisi.nokta, kisi.tum)
             if olay is not None:
                 olaylar.append((iz, olay))
             if iz.kayip_mi(t):
@@ -755,6 +1064,9 @@ class Izleyici:
 
     def alarmlari_kapat(self):
         for iz in self.izler.values():
+            # Yerde/gorus disinda olan kisi icin (yardimcilar yaninda) alarm
+            # 5 sn sonra yeniden calmasin; kisi kalkinca normale doner.
+            iz.alarm_kapali = iz.durum != "NORMAL" or iz.supheli
             iz.sifirla()
             iz.son_yatiyor = False
             iz.son_ani_dusus = None
@@ -764,8 +1076,8 @@ class Izleyici:
         oncelik = {"ALARM": 2, "SAYIYOR": 1, "NORMAL": 0}
         en_iyi, en_puan = None, None
         for iz in self.izler.values():
-            aci = iz.bilgi["aci"] if iz.bilgi["aci"] is not None else -1
-            puan = (oncelik[iz.durum], aci)
+            p = iz.bilgi["puan"] if iz.bilgi["puan"] is not None else -1
+            puan = (oncelik[iz.durum], p)
             if en_puan is None or puan > en_puan:
                 en_iyi, en_puan = iz, puan
         return en_iyi
@@ -1231,7 +1543,7 @@ def bilgi_yaz(tuval, izleyici, t, kisi_sayisi):
     elif sayan:
         iz = max(sayan, key=lambda i: t - i.sayac_basi)
         durum = "SAYIYOR"
-        metin = f"SAYIYOR #{iz.kimlik}  {t - iz.sayac_basi:.1f}/{BEKLEME_SANIYESI} sn"
+        metin = f"SAYIYOR #{iz.kimlik}  {t - iz.sayac_basi:.1f}/{iz.bekleme:g} sn"
     else:
         gizli = [iz for iz in izler if iz.gizli_basi is not None]
         if gizli:
@@ -1241,15 +1553,27 @@ def bilgi_yaz(tuval, izleyici, t, kisi_sayisi):
                      f"{t - iz.gizli_basi:.0f}/{GIZLI_BEKLEME_SN:.0f} sn")
         else:
             durum, metin = "NORMAL", "NORMAL"
+            kayip = [iz for iz in izler if iz.kaybolma_basi is not None]
+            if kayip and KAYBOLMA_UYARI_SN > 0:
+                iz = kayip[0]
+                metin = (f"GORUNMUYOR #{iz.kimlik}  "
+                         f"{min(t - iz.kaybolma_basi, KAYBOLMA_UYARI_SN):.0f}/"
+                         f"{KAYBOLMA_UYARI_SN:.0f} sn")
     cv2.putText(tuval, metin, (10, 32), FONT, 0.9, (0, 0, 0), 5)
     cv2.putText(tuval, metin, (10, 32), FONT, 0.9, DURUM_RENKLERI[durum], 2)
 
     satir = f"kisi:{kisi_sayisi}"
     iz = izleyici.en_kritik()
-    if iz is not None and iz.bilgi["aci"] is not None:
-        hareket = "-" if iz.bilgi["hareket"] is None else f"{iz.bilgi['hareket']:.3f}"
-        satir += (f"  #{iz.kimlik} aci:{iz.bilgi['aci']:.0f} "
-                  f"en/boy:{iz.bilgi['en_boy']:.2f} hareket:{hareket}")
+    if iz is not None and iz.bilgi["puan"] is not None:
+        b = iz.bilgi
+        hareket = "-" if b["hareket"] is None else f"{b['hareket']:.3f}"
+        if b["govde"] is not None:
+            bacak = "-" if b["bacak"] is None else f"{b['bacak']:.1f}"
+            satir += (f"  #{iz.kimlik} govde:{b['govde']:.1f} bacak:{bacak} "
+                      f"alcalma:{b['alcalma']:.2f} hareket:{hareket}")
+        else:
+            satir += (f"  #{iz.kimlik} aci:{b['aci']:.0f} "
+                      f"en/boy:{b['en_boy']:.2f} hareket:{hareket}")
         if iz.bilgi["yatiyor"]:
             satir += " YATIYOR"
     yazi_yaz(tuval, satir, (10, tuval.shape[0] - 12), (230, 230, 230), 0.5)
@@ -1404,7 +1728,8 @@ def isleme_dongusu(p, goster):
 
                 for iz, olay in olaylar:
                     olay["gorunen_kisi_sayisi"] = len(kisiler)
-                    if (olay["olay"] in ("yerde_hareketsiz", "gorus_disi_dusme")
+                    if (olay["olay"] in ("yerde_hareketsiz", "gorus_disi_dusme",
+                                         "kisi_gorunmuyor")
                             and ISKELET_RESMI_EKLE and iz.goruntu is not None):
                         resim, jpeg = iskelet_resmi(iz, sahne)
                         if jpeg is not None:
