@@ -8,7 +8,7 @@ Atölyeler için düşme, gaz ve duman uyarı sistemi. Raspberry Pi 3 kamerayla 
 | --- | --- | --- |
 | `raspberry_pi/kamera_dusme_algilama.py` | Kamera, düşme algılama, MQTT, Arduino ile haberleşme | Raspberry Pi'ye (ya da deneme için PC'ye) |
 | `raspberry_pi/kamera_dusme_algilama.pyproj` | Visual Studio proje dosyası | Visual Studio kullanıyorsanız |
-| `raspberry_pi/testler/` | Tavan kamerası simülasyonu ve senaryo testleri (gerçek kamera gerekmez) | Bilgisayarda çalıştırılır |
+| `raspberry_pi/testler/` | Duvar kamerası simülasyonu ve senaryo testleri (gerçek kamera gerekmez) | Bilgisayarda çalıştırılır |
 | `arduino/test/` | Arduino kodunu bilgisayarda deneyen test | Bilgisayarda çalıştırılır |
 | `arduino/sensor_ve_alarm/sensor_ve_alarm.ino` | Gaz/duman sensörü, buzzer, RGB ışık, acil buton | Arduino'ya (Arduino IDE ile) |
 
@@ -50,54 +50,57 @@ Ortam resmi istenirse sıfırlanıp baştan öğrenilir:
 - Program klasörüne `arka_plan_kaydet` adlı boş bir dosya koymak
 - MQTT komutu göndermek (aşağıda)
 
-## Kamera yeri: tavan
+## Kamera yeri: duvar / tavan köşesi
 
-Kamera tavandaki kutuda, **dik aşağı bakar** (`KAMERA_YERI = "tavan"`, varsayılan). Yukarıdan bakınca ayakta duran insan küçük bir leke gibi görünür (baş, omuz, kalça üst üste), yatan insan ise boydan boya görünür. Algoritma bu yüzden yandan bakan kameradan farklı çalışır:
+Kamera normal bir güvenlik kamerası gibi **duvarın üst kısmına ya da tavan köşesine** takılır ve odaya **30-45 derece eğik** bakar (`KAMERA_YERI = "duvar"`, varsayılan). Program kameranın yüksekliğini ve eğimini bildiği için her eklemin odanın zeminindeki yerini hesaplar (3B geometri):
 
-- **Gövde ve bacak uzanmış mı:** Omuz kalçanın, ayak bileği kalçanın tam altında mı? Tavan kamerasında yüksekteki nokta görüntü merkezinden biraz dışarıda görünür (perspektif); program bunu hesaba katar. Eğilen ve çömelen kişide gövde yatay olabilir ama bacaklar kalçanın altındadır, yatan kişide bacaklar da yerde uzanır.
-- **Omuzlar alçaldı mı:** Kişi yere yaklaştıkça kameradan uzaklaşır, omuzları küçük görünür. 3 m tavanda ayakta 1,0, sandalyede ~0,77, çömelince ~0,69, yerde otururken ~0,65, yerde yatarken ~0,55. Kişi kameranın tam altından dışarı doğru düşerse perspektif gövdeyi kısa gösterir; o zaman bu ölçü kullanılır.
-- **Ani düşüş:** 1 sn içinde omuzlar %25 küçülürse ya da gövde hızla devrilirse.
+- **Dik duruyor mu:** Ayakta duran kişide omuz kalçanın, kalça ayak bileğinin tam üstündedir. Program bu varsayımla eklemleri zemine izdüşürür; ayakta duranda noktalar üst üste gelir, yatanda gövde ve bacaklar zeminde uzanır (`govde`, `bacak` değerleri).
+- **Omuzlar ne kadar yüksekte:** Kişinin omuz genişliği, ayakta yürürken ölçülür. Sonra omuzların görüntüdeki genişliğinden yerden yüksekliği bulunur (ayakta ~1,4 m, sandalyede ~1,1, çömelince ~0,7, yerde yatarken ~0,2). Çömelen ve yerde oturan kişiyi yatan kişiden bu ayırır.
+- **Ani düşüş:** 1 sn içinde omuzlar 0,5 m alçalırsa ya da gövde hızla devrilirse. Bacakları tezgahın arkasındayken yerinde bir anda kaybolmak da düşüş işareti sayılır.
 
 Yerinde yapılacak ayarlar (`kamera_dusme_algilama.py` başında):
 
 | Ayar | Ne | Örnek |
 | --- | --- | --- |
-| `TAVAN_YUKSEKLIGI_M` | Kameranın yerden yüksekliği, metreyle ölçün (±20 cm yeterli) | `3.0` |
-| `GORUNTU_MERKEZI` | Kameranın tam altındaki nokta (görüntü oranı), kamera tam dik ise `(0.5, 0.5)` | `(0.5, 0.5)` |
+| `KAMERA_YUKSEKLIGI_M` | Kameranın yerden yüksekliği; metreyle ölçün (±10 cm) | `2.6` |
+| `KAMERA_EGIM_DERECE` | Kameranın aşağı bakma açısı (yaklaşık yazın) | `35` |
+| `KAMERA_YATAY_ACI` | Lensin yatay görüş açısı (kamera ürün bilgisinde) | `90` |
 | `CIKIS_BOLGELERI` | Kadraj içindeki kapılar (ve kişinin normalde gözden kaybolduğu raf arkaları); burada kaybolan kişi odadan çıkmış sayılır | `[(0.85, 0.35, 1.0, 0.65)]` |
 | `KAYBOLMA_UYARI_SN` | Odanın ortasında düşme işareti olmadan kaybolan kişi için uyarı süresi (0 = kapalı) | `30` |
 
-Dizüstü bilgisayarın kamerasıyla (yandan) denerken `KAMERA_YERI = "yan"` yapın.
+**Eğim açısını program kendisi öğrenir:** Açıyı tam ölçmek zordur. Program odada dik yürüyen insanlara bakarak gerçek eğimi (ayarın ±12 derece çevresinde) bulur ve `kamera_egimi.json` dosyasına kaydeder. Kurulumdan sonra biri odada 30-40 sn dolaşsın, ekranda `[EGIM] ogrenilen egim: ...` yazısı görünür. Kamera yerinden oynatılırsa bu dosyayı silin ya da uygulamadan `egim_sifirla` komutu gönderin.
 
-> Kapsama: 90 derecelik lensle 3 m tavandan ayakta bir insanın başı yaklaşık 3 x 2,4 m'lik alanda kadrajda kalır. Daha geniş alan için geniş açılı lens (örn. Camera Module 3 Wide) gerekir.
+Kamera tavanda dik aşağı bakıyorsa `KAMERA_YERI = "tavan"`; dizüstü bilgisayarın kamerasıyla (yandan) denerken `KAMERA_YERI = "yan"` yapın.
+
+> Kapsama: 90 derecelik lensle 2,6 m'den 35 derece eğik bakan kamera, kameranın ~1 m önünden odanın uzak duvarına kadar ayakta insanı boydan görür (uzaktaki insan küçük görünür, 6-7 m sonrası için çözünürlük denenmeli). Kameranın tam altı görülmez.
 
 ## Düşme algılama
 
 - **Görünür düşme:** Kişi yerde yatıyor ve kıpırdamıyorsa `yerde_hareketsiz` alarmı verilir. Ani düşüşten hemen sonra 1 sn kıpırdamamak yeter (`DUSUS_SONRASI_BEKLEME_SN`), yavaşça kendisi uzanan kişi için 5 sn beklenir (`BEKLEME_SANIYESI`). Yatma kararı son 1,5 sn'deki karelerin %70'ine göre verilir; iskelet titremesi yanlış alarm üretmez. Model bir iki kare kaçırsa da sayaç devam eder. Kişi kalkınca sayaç hemen iptal olur.
 - **Görüş dışına düşme (masa, tezgah, dolap arkası):** Kişi ani düşüş yaptıktan ya da yattıktan sonra kaybolursa, veya başı ve omuzları görünmeyip yalnızca bacakları görünürse (üst gövdesi masanın altında) 10 sn (`GIZLI_BEKLEME_SN`) beklenir. Bu sürede ayakta görünmezse `gorus_disi_dusme` alarmı verilir. Görünen bacakları kıpırdıyorsa süre baştan başlar (bilinci yerinde).
 - **Kişi görünmüyor uyarısı:** Kişi odanın ortasında hiçbir düşme işareti olmadan kaybolur ve 30 sn görünmezse `kisi_gorunmuyor` uyarısı gider (kamera düşüşü göremeyecek kadar hızlı biçimde dolap arkasına düşmüş olabilir). Bu alarm değildir, buzzer çalmaz. Kişi tekrar görünürse `kisi_tekrar_goruldu` gider.
-- **Odadan çıkma:** Çerçevenin kenarından ya da `CIKIS_BOLGELERI` içinden kaybolan kişi için alarm ve uyarı verilmez. Tavan kamerasında kenardan çıkan kişinin önce başı kadrajdan çıkar; program bunu da kenardan çıkış sayar.
+- **Odadan çıkma:** Çerçevenin kenarından ya da `CIKIS_BOLGELERI` içinden kaybolan kişi için alarm ve uyarı verilmez. Kenardan çıkan kişinin önce başı kadrajdan çıkabilir; program bunu da kenardan çıkış sayar.
 - **Alarm kapatılınca** (uygulamadan `alarm_kapat`) yerdeki kişi için alarm, kişi kalkana kadar yeniden çalmaz.
 - **Acil durum butonu (Arduino):** Kamera kişiyi hiç göremese bile butona basılarak yardım çağrılabilir.
 
-Eşikler (`TAVAN_*`, `GIZLI_BEKLEME_SN`, `KAYBOLMA_UYARI_SN`) atölyede yapılacak denemelerle ayarlanmalıdır. Canlı pencerenin altındaki satırda `govde`, `bacak`, `alcalma` değerleri görünür; ayar yaparken bunlara bakılır.
+Eşikler (`GOVDE_ESIGI_M`, `OMUZ_ALCAK_M`, `GIZLI_BEKLEME_SN`, `KAYBOLMA_UYARI_SN`) atölyede yapılacak denemelerle ayarlanmalıdır. Canlı pencerenin altındaki satırda `govde`, `bacak`, `omuz` değerleri görünür; ayar yaparken bunlara bakılır.
 
 ## Testler
 
-Gerçek kamera olmadan, sentetik iskelet verisiyle: `raspberry_pi/testler/tavan_simulasyon.py` insanın 3B iskeletini oluşturur (yürüme, eğilme, çömelme, oturma, düşme...), tavandaki kameraya göre görüntüye düşürür, masa ve dolapların arkasında kalan eklemleri gizler, gürültü ve kaçırılan kareler ekler.
+Gerçek kamera olmadan, sentetik iskelet verisiyle: `raspberry_pi/testler/kamera_simulasyon.py` insanın 3B iskeletini oluşturur (yürüme, eğilme, çömelme, oturma, düşme...), duvardaki eğik kameraya göre görüntüye düşürür, masa ve dolapların arkasında kalan eklemleri gizler, gürültü ve kaçırılan kareler ekler.
 
 ```bash
 cd raspberry_pi
 python3 -m unittest discover -s testler -v            # tüm testler
-python3 testler/test_tavan_senaryolari.py --rapor     # senaryo tablosu
+python3 testler/test_senaryolar.py --rapor            # senaryo tablosu
 
 cd ../arduino/test
 g++ -std=c++17 -I. test_sensor_ve_alarm.cpp -o arduino_test && ./arduino_test
 ```
 
-Her senaryo 5 farklı gürültüyle, Pi hızında (5 kare/sn) ve bilgisayar hızında (15 kare/sn) denenir. Senaryolar: eğilme, çömelip ayakkabı bağlama, diz çökme, sandalyede ve masada oturma, yerde oturma, kenardan ve kapıdan odadan çıkma, dolap arkasına yürüme, düşüp hemen kalkma, öne/arkaya/yana düşme, kameranın altından dışarı düşme, bayılma, masa/tezgah/dolap arkasına düşme, iki kişi.
+Her senaryo 5 farklı gürültüyle, Pi hızında (5 kare/sn) ve bilgisayar hızında (15 kare/sn) denenir. Senaryolar: eğilme, çömelip ayakkabı bağlama, diz çökme, sandalyede ve masada oturma, yerde oturma, kenardan ve kapıdan odadan çıkma, dolap arkasına yürüme, düşüp hemen kalkma, öne/arkaya/yana düşme, kameraya doğru ve kameradan uzağa düşme, odanın uzak ucunda düşme, bayılma, masa/tezgah/dolap arkasına düşme, iki kişi. Ayrıca kamera ±10 cm yüksekte ya da ±5 derece farklı eğimle takılmış gibi denenir (eğimi kendisi öğrenir), tavan kamerası için kısa bir set de vardır.
 
-> Sınır: Testler sentetik iskeletle yapıldı. MediaPipe modeli çoğunlukla önden/yandan çekilmiş insan resimleriyle eğitildi; tam tepeden bakan kamerada iskeleti ne kadar iyi bulduğu gerçek kamerayla denenmeli. İskelet tepeden zayıf bulunursa kamera tavanın köşesine, odaya 30-45 derece eğik bakacak şekilde takılabilir.
+> Sınır: Testler sentetik iskeletle yapıldı; gerçek kamerayla MediaPipe'ın bu açıda iskeleti ne kadar iyi bulduğu denenmeli. Bilinen zayıf nokta: kameraya çok yakında, bakış yönü boyunca yan yatan kişi (omuzlar üst üste görünür) bazen yatıyor sayılmaz. Esya arkasına düşmede alarm ~12 sn'de gelir (10 sn bekleme), çünkü kişinin kendisi kalkabilir.
 
 **Birden fazla kişi:** `ISKELET_MODU = "resim"` iken kişiler her karede baştan aranır, böylece yan yana duran iki kişinin ikisi de bulunur. `"video"` modu biraz daha hızlıdır ama MediaPipe yakın duran ikinci kişiyi kaçırır. Pencere ayrı, görüntü işleme ayrı iş parçacığında çalışır; işleme yavaşlasa da pencere donmaz. Bir adım 3 sn'den uzun sürerse ekrana `[YAVAS]` satırıyla hangi adım olduğu yazılır.
 

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 # =====================================================================
-#  TAVAN KAMERASI SENARYO TESTLERI (gercek kamera gerekmez)
+#  DUVAR KAMERASI SENARYO TESTLERI (gercek kamera gerekmez)
 #
 #  Calistirma (raspberry_pi klasorunde):
 #      python3 -m unittest discover -s testler -v
 #  Senaryo tablosu (rapor icin):
-#      python3 testler/test_tavan_senaryolari.py --rapor
+#      python3 testler/test_senaryolar.py --rapor
 #
-#  Her senaryo tavana monte edilmis (3 m, dik asagi bakan, 90 derece lens,
-#  320x240) kamera ile sentetik iskelet verisinden uretilir; 5 farkli rastgele
-#  gurultu ile, Pi hizinda (5 kare/sn) ve bilgisayar hizinda (15 kare/sn) denenir.
+#  Kamera, guvenlik kamerasi gibi duvarin ust kismina takili: 2.6 m yukseklikte,
+#  odaya 35 derece egik asagi bakiyor, 90 derece lens, 320x240. Her senaryo
+#  sentetik iskelet verisiyle, 5 farkli rastgele gurultuyle, Pi hizinda
+#  (5 kare/sn) ve bilgisayar hizinda (15 kare/sn) denenir. Ayrica bazi
+#  senaryolar tavandan dik bakan kamerayla da denenir (KAMERA_YERI="tavan").
 # =====================================================================
 
 import contextlib
@@ -26,24 +28,25 @@ from types import SimpleNamespace  # noqa: E402
 import numpy as np  # noqa: E402
 
 import kamera_dusme_algilama as k  # noqa: E402
-import tavan_simulasyon as s  # noqa: E402
+import kamera_simulasyon as s  # noqa: E402
 
 TOHUMLAR = (1, 2, 3, 4, 5)
 HIZLAR = (5, 15)
 ALARMLAR = ("yerde_hareketsiz", "gorus_disi_dusme")
 UYARILAR = ALARMLAR + ("kisi_gorunmuyor",)
 
-# Oda: kamera (3.0, 2.25) noktasinin 3 m yukarisinda. Ayakta bir insanin basi
-# yaklasik x 1.5-4.5 m, y 1.1-3.4 m arasinda kadrajda kalir.
-KAPI = (4.75, 1.6, 5.4, 2.9)  # metre; goruntude sag kenarin biraz icinde
-MASA = s.masa(3.4, 4.6, 1.5, 2.3)            # calisma masasi (ust tabla 0.75 m)
-BUYUK_MASA = s.masa(1.6, 3.2, 1.2, 2.2)      # buyuk tezgah
-DOLAP = s.dolap(2.9, 3.3, 1.2, 2.0, 2.2)     # 2.2 m dolap
+# Oda (metre): kamera (3.0, -0.6) noktasinda duvarda, 2.6 m yukseklikte, +y
+# yonune (odaya) bakiyor. Kisiler y = 1.5-4.5 m arasinda dolasiyor.
+# "Esya arkasi" = esyanin kameraya gore arka tarafi (y daha buyuk).
+KAPI = (5.0, 1.8, 5.6, 2.8)                        # sag duvardaki kapi
+TEZGAH = s.Kutu("tezgah", 3.2, 4.8, 1.8, 2.4, 0.0, 0.9)    # dolapli calisma tezgahi
+UZUN_TEZGAH = s.Kutu("tezgah", 1.0, 3.0, 1.6, 2.2, 0.0, 1.0)
+DOLAP = s.dolap(2.2, 3.2, 2.0, 2.4, 2.0)          # 2 m dolap
 
 
-def kos(sahne, kisiler, sure, fps, komutlar=None):
+def kos(sahne, kisiler, sure, fps, komutlar=None, izleyici=None):
     """Senaryoyu calistirir. Dondurur: [(t, olay, kisi_no), ...]"""
-    izleyici = k.Izleyici()
+    izleyici = izleyici or k.Izleyici()
     olaylar = []
     komutlar = dict(komutlar or {})
     for j in range(int(sure * fps) + 1):
@@ -75,16 +78,18 @@ def beklenene_uyuyor(alarm, beklenen):
                                      for tur, en_gec in beklenen)
 
 
-def _kamera(gercek_yukseklik=3.0):
-    return s.TavanKamerasi(yukseklik=gercek_yukseklik)
+def _kamera(yukseklik=2.6, egim=35.0):
+    return s.DuvarKamerasi(yukseklik=yukseklik, egim=egim)
 
 
 def _kapi_bolgesi(kamera):
-    """KAPI (metre) -> goruntu orani (zemin seviyesinde)."""
+    """KAPI (metre, 0-2 m yukseklik) -> goruntu orani kutusu."""
     x0, y0, x1, y1 = KAPI
-    u0, v0 = kamera.izdusum((x0, y0, 1.0))
-    u1, v1 = kamera.izdusum((x1, y1, 1.0))
-    return (u0 / kamera.w, v0 / kamera.h, min(u1 / kamera.w, 1.0), v1 / kamera.h)
+    noktalar = [kamera.izdusum((x, y, z)) for x in (x0, x1) for y in (y0, y1)
+                for z in (0.0, 2.0)]
+    us, vs = [p[0] for p in noktalar], [p[1] for p in noktalar]
+    return (max(min(us) / kamera.w, 0.0), max(min(vs) / kamera.h, 0.0),
+            min(max(us) / kamera.w, 1.0), min(max(vs) / kamera.h, 1.0))
 
 
 # ------------------------------------------------------------------
@@ -111,183 +116,196 @@ def senaryo(ad, aciklama, beklenen, sure):
 
 @senaryo("yurume", "Odada dolasma", None, 30)
 def _(t):
-    return _sahne(t), [s.Kisi3B(1.8, 1.5).yuru(4.2, 1.5).yuru(4.2, 3.0).yuru(1.8, 3.0)
-                       .yuru(3.0, 2.2).bekle(15)]
+    return _sahne(t), [s.Kisi3B(1.8, 1.8).yuru(4.2, 1.8).yuru(4.2, 4.0).yuru(1.8, 4.0)
+                       .yuru(3.0, 2.8).bekle(15)]
 
 
 @senaryo("egilme", "Egilip yerden bir sey alma (6 sn egik)", None, 20)
 def _(t):
-    return _sahne(t), [s.Kisi3B(2.2, 1.6, 30).yuru(3.6, 2.8).gecis(s.egilme(), 0.6)
+    return _sahne(t), [s.Kisi3B(2.2, 2.0, 30).yuru(3.6, 3.2).gecis(s.egilme(), 0.6)
                        .bekle(6).gecis(s.AYAKTA, 0.8).bekle(6)]
 
 
 @senaryo("comelme", "Comelip ayakkabi baglama (10 sn)", None, 25)
 def _(t):
-    return _sahne(t), [s.Kisi3B(4.0, 1.6).yuru(2.4, 2.9).gecis(s.comelme_ayakkabi(), 0.8)
+    return _sahne(t), [s.Kisi3B(4.0, 2.0).yuru(2.4, 3.3).gecis(s.comelme_ayakkabi(), 0.8)
+                       .bekle(10).gecis(s.AYAKTA, 1.0).bekle(6)]
+
+
+@senaryo("comelme_uzakta_yandan", "Uzakta, kameraya yandan durup comelme (10 sn)",
+         None, 25)
+def _(t):
+    return _sahne(t), [s.Kisi3B(3.0, 4.3, 0).bekle(2).gecis(s.comelme_ayakkabi(), 0.8)
                        .bekle(10).gecis(s.AYAKTA, 1.0).bekle(6)]
 
 
 @senaryo("diz_cokme", "Tek diz yerde ayakkabi baglama (10 sn)", None, 25)
 def _(t):
-    return _sahne(t), [s.Kisi3B(1.8, 2.8, -40).bekle(2).gecis(s.diz_cokme_ayakkabi(), 0.8)
+    return _sahne(t), [s.Kisi3B(1.8, 3.2, -40).bekle(2).gecis(s.diz_cokme_ayakkabi(), 0.8)
                        .bekle(10).gecis(s.AYAKTA, 1.0).bekle(6)]
 
 
 @senaryo("hizli_comelme", "Hizla comelip kalkma (ani alcalma ama dusme degil)", None, 20)
 def _(t):
-    return _sahne(t), [s.Kisi3B(3.5, 2.6, 150).bekle(2).gecis(s.comelme_ayakkabi(), 0.3)
+    return _sahne(t), [s.Kisi3B(3.5, 3.0, 150).bekle(2).gecis(s.comelme_ayakkabi(), 0.3)
                        .bekle(4).gecis(s.AYAKTA, 0.5).bekle(4)
                        .gecis(s.egilme(), 0.3).bekle(4).gecis(s.AYAKTA, 0.4).bekle(4)]
 
 
 @senaryo("sandalye", "Sandalyede 40 sn oturma", None, 45)
 def _(t):
-    return _sahne(t), [s.Kisi3B(2.2, 2.9, 20).bekle(2).gecis(s.sandalye_oturma(), 1.0)
+    return _sahne(t), [s.Kisi3B(2.2, 3.3, 20).bekle(2).gecis(s.sandalye_oturma(), 1.0)
                        .bekle(40)]
 
 
-@senaryo("masada_oturma", "Masada oturma, bacaklar masanin altinda (40 sn)", None, 45)
+@senaryo("masada_oturma", "Tezgahin arkasinda oturma, bacaklar tezgahin arkasinda (40 sn)",
+         None, 45)
 def _(t):
-    # Kisi masanin guneyinde, yuzu masaya (kuzeye) donuk; dizleri masa altinda.
-    return _sahne(t, [MASA]), [s.Kisi3B(4.0, 2.75, -90).bekle(2)
-                               .gecis(s.sandalye_oturma(), 1.0).bekle(40)]
+    # Kisi tezgahin arkasinda, yuzu kameraya donuk; bacaklari tezgahin arkasinda kalir.
+    return _sahne(t, [TEZGAH]), [s.Kisi3B(4.0, 2.55, -90).bekle(2)
+                                 .gecis(s.sandalye_oturma(), 1.0).bekle(40)]
 
 
 @senaryo("yerde_oturma", "Yerde bacaklar uzanmis oturma (20 sn)", None, 30)
 def _(t):
-    return _sahne(t), [s.Kisi3B(3.6, 2.0, 160).bekle(2).gecis(s.yerde_oturma(), 1.5)
+    return _sahne(t), [s.Kisi3B(3.6, 2.6, 160).bekle(2).gecis(s.yerde_oturma(), 1.5)
                        .bekle(20).gecis(s.AYAKTA, 1.5).bekle(4)]
 
 
 @senaryo("odadan_cikma_kenar", "Odadan cikma (kadraj kenarindan)", None, 25)
 def _(t):
-    return _sahne(t), [s.Kisi3B(2.5, 2.2).bekle(2).yuru(6.5, 2.2).yok_ol(15)]
+    return _sahne(t), [s.Kisi3B(2.5, 2.4).bekle(2).yuru(-1.5, 2.4).yok_ol(15)]
 
 
 @senaryo("odadan_cikma_kapi", "Odadan cikma (kadraj icindeki kapidan)", None, 25)
 def _(t):
-    return _sahne(t), [s.Kisi3B(2.0, 2.5).bekle(2).yuru(4.4, 2.3).yuru(5.0, 2.3)
+    return _sahne(t), [s.Kisi3B(2.0, 3.0).bekle(2).yuru(4.6, 2.3).yuru(5.3, 2.3)
                        .yok_ol(15)]
 
 
-@senaryo("odadan_kosarak_cikma", "Kosarak odadan cikma (ust kenardan)", None, 20)
+@senaryo("odadan_kosarak_cikma", "Kosarak odadan cikma (kameranin altindan)", None, 20)
 def _(t):
-    return _sahne(t), [s.Kisi3B(3.0, 3.2).bekle(2).yuru(3.0, -0.5, hiz=3.5).yok_ol(15)]
+    return _sahne(t), [s.Kisi3B(3.0, 3.5).bekle(2).yuru(3.0, -0.5, hiz=3.5).yok_ol(15)]
 
 
 @senaryo("dolap_arkasina_yurume", "Dolap arkasina yuruyup 20 sn gozden kaybolma (dusmeden)",
          None, 30)
 def _(t):
-    return _sahne(t, [DOLAP]), [s.Kisi3B(3.45, 3.0).bekle(2).yuru(3.45, 1.6).bekle(20)
-                                .yuru(3.45, 3.0)]
+    return _sahne(t, [DOLAP]), [s.Kisi3B(3.9, 3.0).bekle(2).yuru(2.7, 3.0).bekle(20)
+                                .yuru(3.9, 3.0)]
 
 
 @senaryo("dolap_arkasinda_uzun", "Dolap arkasinda 40 sn gorunmeden kalma: sadece uyari",
          [("kisi_gorunmuyor", 36.0)], 45)
 def _(t):
-    return _sahne(t, [DOLAP]), [s.Kisi3B(3.45, 3.0).bekle(2).yuru(3.45, 1.6).bekle(40)]
+    return _sahne(t, [DOLAP]), [s.Kisi3B(3.9, 3.0).bekle(2).yuru(2.7, 3.0).bekle(40)]
 
 
-@senaryo("masa_altina_egilme", "Masanin altina egilip kablo duzeltme (8 sn), kalkma",
+@senaryo("masa_altina_egilme", "Tezgahin arkasinda yere egilip 8 sn calisma, kalkma",
          None, 25)
 def _(t):
-    return _sahne(t, [MASA]), [s.Kisi3B(4.0, 2.65, -90).bekle(2).gecis(s.egilme(80), 0.7)
-                               .bekle(8).gecis(s.AYAKTA, 0.8).bekle(8)]
+    return _sahne(t, [TEZGAH]), [s.Kisi3B(4.0, 2.7, 90).bekle(2).gecis(s.egilme(80), 0.7)
+                                 .bekle(8).gecis(s.AYAKTA, 0.8).bekle(8)]
 
 
 @senaryo("dusup_hemen_kalkma", "Tokezleyip dusme, 1 sn icinde kalkma", None, 20)
 def _(t):
-    p = s.Kisi3B(2.6, 2.2, 0).bekle(2).dus("on", 0.8).bekle(0.8)
+    p = s.Kisi3B(2.6, 2.6, 0).bekle(2).dus("on", 0.8).bekle(0.8)
     return _sahne(t), [p.gecis(s.AYAKTA, 1.0).bekle(10)]
 
 
-@senaryo("masa_arkasina_dusup_kalkma", "Masa arkasina dusup 5 sn sonra kalkma",
+@senaryo("masa_arkasina_dusup_kalkma", "Tezgah arkasina dusup 5 sn sonra kalkma",
          None, 30)
 def _(t):
-    p = s.Kisi3B(4.0, 2.6, -90).bekle(2).dus("on", 0.8).bekle(5)
-    return _sahne(t, [MASA]), [p.gecis(s.AYAKTA, 1.2).bekle(15)]
+    p = s.Kisi3B(4.0, 2.7, 90).bekle(2).dus("on", 0.8).bekle(5)
+    return _sahne(t, [TEZGAH]), [p.gecis(s.AYAKTA, 1.2).bekle(15)]
 
 
 # ---- DUSMELER (alarm vermeli) ----
 # Dusme t=2 sn'de baslar. "en gec" degerleri: gorunur dusme icin 3.5 sn icinde
-# (proje hedefi 3 sn: dusus bitiminden itibaren ~2.3 sn), gorus disi icin
-# GIZLI_BEKLEME_SN (10 sn) + birkac sn.
+# (proje hedefi 3 sn), esya arkasina dusme icin GIZLI_BEKLEME_SN (10 sn) + birkac sn.
+# Esya arkasina dusen kisinin bir kismi gorunur kalirsa "yerde_hareketsiz",
+# tamamen gizlenirse "gorus_disi_dusme" gelir; ikisi de dogru sonuctur.
+ESYA_ARKASI = [("yerde_hareketsiz", 15.0), ("gorus_disi_dusme", 15.0)]
 
-@senaryo("dusme_orta_on", "Odanin ortasinda one dusme", [("yerde_hareketsiz", 5.5)], 15)
+
+@senaryo("dusme_one", "Odanin ortasinda one dusme (goruntude yana)",
+         [("yerde_hareketsiz", 5.5)], 15)
 def _(t):
-    return _sahne(t), [s.Kisi3B(2.4, 2.4, 10).bekle(2).dus("on").bekle(12)]
+    return _sahne(t), [s.Kisi3B(2.4, 2.8, 10).bekle(2).dus("on").bekle(12)]
 
 
-@senaryo("dusme_orta_arka", "Odanin ortasinda arkaya dusme", [("yerde_hareketsiz", 5.5)], 15)
+@senaryo("dusme_arkaya", "Arkaya dusme", [("yerde_hareketsiz", 5.5)], 15)
 def _(t):
-    return _sahne(t), [s.Kisi3B(3.6, 2.2, 0).bekle(2).dus("arka").bekle(12)]
+    return _sahne(t), [s.Kisi3B(3.6, 2.6, 0).bekle(2).dus("arka").bekle(12)]
 
 
 @senaryo("dusme_yana", "Yana dusme", [("yerde_hareketsiz", 5.5)], 15)
 def _(t):
-    return _sahne(t), [s.Kisi3B(2.6, 1.8, 0).bekle(2).dus("sag").bekle(12)]
+    return _sahne(t), [s.Kisi3B(2.6, 3.2, 0).bekle(2).dus("sag").bekle(12)]
 
 
-@senaryo("dusme_merkezden_disa", "Kameranin altindan disa dogru dusme (perspektif zor)",
+@senaryo("dusme_kameraya_dogru", "Kameraya dogru dusme (goruntude kisa gorunur)",
          [("yerde_hareketsiz", 6.0)], 15)
 def _(t):
-    return _sahne(t), [s.Kisi3B(3.0, 2.25, 0).bekle(2).dus("on").bekle(12)]
+    return _sahne(t), [s.Kisi3B(3.0, 3.6, -90).bekle(2).dus("on").bekle(12)]
 
 
-@senaryo("dusme_merkeze_dogru", "Kenardan kameranin altina dogru dusme",
-         [("yerde_hareketsiz", 5.5)], 15)
+@senaryo("dusme_kameradan_uzaga", "Kameradan uzaga dusme (goruntude kisa gorunur)",
+         [("yerde_hareketsiz", 6.0)], 15)
 def _(t):
-    return _sahne(t), [s.Kisi3B(4.3, 2.6, 195).bekle(2).dus("on").bekle(12)]
+    return _sahne(t), [s.Kisi3B(3.0, 2.2, 90).bekle(2).dus("on").bekle(12)]
+
+
+@senaryo("dusme_uzakta", "Odanin uzak ucunda dusme", [("yerde_hareketsiz", 6.0)], 15)
+def _(t):
+    return _sahne(t), [s.Kisi3B(2.6, 4.6, 20).bekle(2).dus("on").bekle(12)]
 
 
 @senaryo("dusme_yururken", "Yururken tokezleyip dusme", [("yerde_hareketsiz", 6.0)], 16)
 def _(t):
-    p = s.Kisi3B(1.8, 2.8).yuru(2.6, 2.6)  # ~0.7 sn yuruyus
+    p = s.Kisi3B(1.8, 3.2).yuru(2.6, 3.0)  # ~0.7 sn yuruyus
     return _sahne(t), [p.bekle(1.3).dus("on").bekle(12)]
 
 
 @senaryo("bayilma", "Bayilma: dizlerin ustune cokup yavasca yere yigilma",
          [("yerde_hareketsiz", 10.0)], 16)
 def _(t):
-    p = s.Kisi3B(2.4, 2.8, -20).bekle(2).gecis(s.diz_cokme_ayakkabi(), 0.8)
+    p = s.Kisi3B(2.4, 3.2, -20).bekle(2).gecis(s.diz_cokme_ayakkabi(), 0.8)
     return _sahne(t), [p.gecis(s.yatma("on", 30), 1.2).bekle(12)]
 
 
-@senaryo("masa_arkasina_dusme", "Masa arkasina dusme (ust govde masanin altinda)",
-         [("gorus_disi_dusme", 15.0)], 20)
+@senaryo("masa_arkasina_dusme", "Tezgahin arkasina dusme", ESYA_ARKASI, 20)
 def _(t):
-    return _sahne(t, [MASA]), [s.Kisi3B(4.0, 2.6, -90).bekle(2).dus("on").bekle(18)]
+    return _sahne(t, [TEZGAH]), [s.Kisi3B(4.0, 2.7, 90).bekle(2).dus("on").bekle(18)]
 
 
-# Kisi 0.3-0.4 sn icinde tezgahin/dolabin arkasinda kayboluyor; 5 kare/sn'de kamera
-# dususun kendisini ancak bazen goruyor. Gorurse 10 sn'de alarm, goremezse 30 sn'de
-# "kisi_gorunmuyor" uyarisi.
-@senaryo("tezgah_altina_dusme", "Buyuk tezgahin altina dusup tamamen gozden kaybolma",
-         [("gorus_disi_dusme", 15.0), ("kisi_gorunmuyor", 36.0)], 40)
+@senaryo("tezgah_arkasina_yana_dusme", "Uzun tezgahin arkasina, tezgah boyunca dusme",
+         ESYA_ARKASI + [("kisi_gorunmuyor", 36.0)], 40)
 def _(t):
-    return _sahne(t, [BUYUK_MASA]), [s.Kisi3B(2.4, 2.45, -90).bekle(2).dus("on")
-                                      .bekle(18)]
+    return _sahne(t, [UZUN_TEZGAH]), [s.Kisi3B(1.4, 2.5, 0).bekle(2).dus("on")
+                                       .bekle(38)]
 
 
 @senaryo("dolap_arkasina_dusme", "Dolabin yanindan arkasina dusme",
-         [("gorus_disi_dusme", 15.0), ("kisi_gorunmuyor", 36.0)], 40)
+         ESYA_ARKASI + [("kisi_gorunmuyor", 36.0)], 40)
 def _(t):
-    return _sahne(t, [DOLAP]), [s.Kisi3B(3.6, 2.3, -90).bekle(2).dus("on").bekle(38)]
+    return _sahne(t, [DOLAP]), [s.Kisi3B(3.5, 2.9, 180).bekle(2).dus("on").bekle(38)]
 
 
-@senaryo("dusen_ve_yuruyen", "Iki kisi: biri duser, oteki yanindan gecer",
+@senaryo("dusen_ve_yuruyen", "Iki kisi: biri duser, oteki onunden gecer",
          [("yerde_hareketsiz", 6.0)], 16)
 def _(t):
-    return _sahne(t), [s.Kisi3B(2.2, 1.7, 0).bekle(2).dus("on").bekle(14),
-                       s.Kisi3B(4.2, 3.1).bekle(1).yuru(1.8, 3.1, hiz=1.0).bekle(10)]
+    return _sahne(t), [s.Kisi3B(2.2, 3.4, 0).bekle(2).dus("on").bekle(14),
+                       s.Kisi3B(4.2, 2.6).bekle(1).yuru(1.8, 2.6, hiz=1.0).bekle(10)]
 
 
-@senaryo("masa_arkasi_yardim_gelir", "Masa arkasina dusen kisiye kapidan yardim gelir",
-         [("gorus_disi_dusme", 15.0)], 22)
+@senaryo("masa_arkasi_yardim_gelir", "Tezgah arkasina dusen kisiye kapidan yardim gelir",
+         ESYA_ARKASI, 22)
 def _(t):
-    return _sahne(t, [MASA]), [
-        s.Kisi3B(4.0, 2.6, -90).bekle(2).dus("on").bekle(20),
-        s.Kisi3B(6.5, 2.9).yok_ol(5).yuru(3.0, 2.9, hiz=1.0).bekle(20)]
+    return _sahne(t, [TEZGAH]), [
+        s.Kisi3B(4.0, 2.7, 90).bekle(2).dus("on").bekle(20),
+        s.Kisi3B(6.5, 3.6).yok_ol(5).yuru(3.0, 3.6, hiz=1.0).bekle(20)]
 
 
 def _ayar(ad):
@@ -315,26 +333,43 @@ def sessiz():
         yield
 
 
-def senaryo_kos(ad, tohum, fps, kamera=None):
+TAVAN_AYARI = {"KAMERA_YERI": "tavan", "KAMERA_YUKSEKLIGI_M": 3.0}
+
+
+def egim_ogret(kamera, fps=5, tohum=1):
+    """Kurulumdan sonraki ilk dakikalar: biri odada dolasir, program egimi ogrenir.
+    Ogrenen Izleyici'yi dondurur (senaryo ayni Izleyici ile devam eder)."""
+    izleyici = k.Izleyici()
+    yol = (s.Kisi3B(1.8, 1.8).yuru(4.2, 1.8).yuru(4.2, 4.0).yuru(1.8, 4.0)
+           .yuru(1.8, 1.8).yuru(4.2, 4.0).bekle(5))
+    with sessiz():
+        kos(s.Sahne(kamera=kamera, tohum=100 + tohum), [yol], 40, fps, izleyici=izleyici)
+    izleyici.izler.clear()  # ogretici kisi odadan cikti; senaryo yeni kisilerle baslar
+    return izleyici
+
+
+def senaryo_kos(ad, tohum, fps, kamera=None, ayar=None, ogret=False):
     aciklama, kur, beklenen, sure = SENARYOLAR[ad]
     sahne, kisiler = kur(tohum)
     if kamera is not None:
         sahne.kamera = kamera
-    with ayarlar(**_ayar(ad)), sessiz():
-        return kos(sahne, kisiler, sure, fps)
+    with ayarlar(**{**_ayar(ad), **(ayar or {})}):
+        izleyici = egim_ogret(sahne.kamera, fps, tohum) if ogret else None
+        with sessiz():
+            return kos(sahne, kisiler, sure, fps, izleyici=izleyici)
 
 
-class TavanSenaryolari(unittest.TestCase):
+class DuvarSenaryolari(unittest.TestCase):
 
     def setUp(self):
-        self.assertEqual(k.KAMERA_YERI, "tavan")
+        self.assertEqual(k.KAMERA_YERI, "duvar")
 
-    def _dene(self, ad, kamera=None, tohumlar=TOHUMLAR, hizlar=HIZLAR):
+    def _dene(self, ad, kamera=None, ayar=None, tohumlar=TOHUMLAR, hizlar=HIZLAR):
         aciklama, _, beklenen, _ = SENARYOLAR[ad]
         for fps in hizlar:
             for tohum in tohumlar:
                 with self.subTest(senaryo=ad, fps=fps, tohum=tohum):
-                    olaylar = senaryo_kos(ad, tohum, fps, kamera)
+                    olaylar = senaryo_kos(ad, tohum, fps, kamera, ayar)
                     alarm = ilk_alarm(olaylar)
                     self.assertTrue(beklenene_uyuyor(alarm, beklenen),
                                     f"{aciklama}: beklenen {beklenen}, olan {olaylar}")
@@ -344,29 +379,48 @@ def _test_ekle(ad):
     def test(self):
         self._dene(ad)
     test.__doc__ = SENARYOLAR[ad][0]
-    setattr(TavanSenaryolari, f"test_{ad}", test)
+    setattr(DuvarSenaryolari, f"test_{ad}", test)
 
 
 for _ad in SENARYOLAR:
     _test_ekle(_ad)
 
 
-class KameraYuksekligiFarkli(unittest.TestCase):
-    """Ayarda 3 m yaziyor ama kamera 2.8 m ya da 3.2 m'ye takilmis (olcum hatasi).
-    Not: 40 cm'lik hatada (2.6 / 3.4 m) dusme olmayan hareketler yine alarm vermiyor
-    ama kameranin altindan disa dogru dusme bazen kaciyor. TAVAN_YUKSEKLIGI_M
-    yerinde metreyle olculup yazilmali."""
+class TavanKamerasi(DuvarSenaryolari):
+    """Ayni hareketler, tavandan dik asagi bakan kamerayla (esyasiz senaryolar)."""
 
-    ONEMLI = ("egilme", "comelme", "sandalye", "yerde_oturma", "dusme_orta_on",
-              "dusme_merkezden_disa", "masa_arkasina_dusme")
+    SENARYOLAR = ("yurume", "egilme", "comelme", "diz_cokme", "sandalye", "yerde_oturma",
+                  "dusup_hemen_kalkma", "dusme_one", "dusme_arkaya", "dusme_yana",
+                  "dusme_yururken", "bayilma", "dusen_ve_yuruyen")
 
-    def test_farkli_yukseklik(self):
-        for h in (2.8, 3.2):
+    def setUp(self):
+        pass
+
+    def test_tavan(self):
+        for ad in self.SENARYOLAR:
+            self._dene(ad, kamera=s.TavanKamerasi(), ayar=TAVAN_AYARI, tohumlar=(1, 2, 3))
+
+
+for _ad in SENARYOLAR:  # alt sinif duvar testlerini tekrar calistirmasin
+    setattr(TavanKamerasi, f"test_{_ad}", None)
+
+
+class OlcumHatasi(unittest.TestCase):
+    """Ayarda 2.6 m / 35 derece yaziyor ama kamera biraz farkli takilmis.
+    Yukseklik metreyle +-10 cm olculur; egim aciyi tahmin etmek zordur (+-5 derece),
+    program onu odada yuruyen insanlardan ogrenir (egim_ogret)."""
+
+    ONEMLI = ("egilme", "comelme", "comelme_uzakta_yandan", "sandalye", "yerde_oturma",
+              "dusme_one", "dusme_kameraya_dogru", "dusme_kameradan_uzaga",
+              "masa_arkasina_dusme")
+
+    def test_yukseklik_ve_egim_hatasi(self):
+        for h, e in ((2.5, 35.0), (2.7, 35.0), (2.6, 30.0), (2.6, 40.0), (2.5, 30.0), (2.7, 40.0)):
             for ad in self.ONEMLI:
                 aciklama, _, beklenen, _ = SENARYOLAR[ad]
                 for tohum in (1, 2, 3):
-                    with self.subTest(yukseklik=h, senaryo=ad, tohum=tohum):
-                        olaylar = senaryo_kos(ad, tohum, 5, _kamera(h))
+                    with self.subTest(yukseklik=h, egim=e, senaryo=ad, tohum=tohum):
+                        olaylar = senaryo_kos(ad, tohum, 5, _kamera(h, e), ogret=True)
                         alarm = ilk_alarm(olaylar)
                         if beklenen is None:
                             self.assertIsNone(alarm, olaylar)
@@ -375,17 +429,42 @@ class KameraYuksekligiFarkli(unittest.TestCase):
                             self.assertIn(alarm[1], [b[0] for b in beklenen], olaylar)
 
 
+class EgimOgrenme(unittest.TestCase):
+    """Ayardaki egim yanlis girilmis: yuruyen birine bakarak dogrusunu bulur ve kaydeder."""
+
+    def test_egimi_bulur_ve_dosyaya_yazar(self):
+        import tempfile
+        for gercek in (28.0, 35.0, 42.0):
+            with self.subTest(gercek=gercek), tempfile.TemporaryDirectory() as klasor:
+                dosya = os.path.join(klasor, "egim.json")
+                izleyici = k.Izleyici(dosya)
+                yol = (s.Kisi3B(1.8, 1.8).yuru(4.2, 1.8).yuru(4.2, 4.0).yuru(1.8, 4.0)
+                       .yuru(3.0, 2.8).bekle(5))
+                with sessiz():
+                    kos(s.Sahne(kamera=_kamera(2.6, gercek), tohum=7), [yol], 30, 5,
+                        izleyici=izleyici)
+                self.assertIsNotNone(k._ogrenilen_egim)
+                self.assertAlmostEqual(k._ogrenilen_egim, gercek, delta=1.5)
+                ogrenilen = k._ogrenilen_egim
+                with sessiz():
+                    yeni = k.Izleyici(dosya)  # yeniden baslatma: dosyadan okur
+                self.assertEqual(k._ogrenilen_egim, ogrenilen)
+                yeni.egim.sifirla()
+                self.assertIsNone(k._ogrenilen_egim)
+                self.assertFalse(os.path.exists(dosya))
+
+
 class AlarmKapatma(unittest.TestCase):
 
     def test_kapatilan_alarm_kisi_kalkana_kadar_tekrar_calmaz(self):
-        p = (s.Kisi3B(2.4, 2.4, 10).bekle(2).dus("on").bekle(20)
+        p = (s.Kisi3B(2.4, 2.8, 10).bekle(2).dus("on").bekle(20)
              .gecis(s.AYAKTA, 1.2).bekle(4).dus("on").bekle(10))
         with sessiz():
             olaylar = kos(_sahne(1), [p], 40, 5, komutlar={8.0: "alarm_kapat"})
         alarmlar = [t for t, o, _ in olaylar if o in ALARMLAR]
         self.assertEqual(len(alarmlar), 2, olaylar)
         self.assertLess(alarmlar[0], 8.0)
-        self.assertGreater(alarmlar[1], 31.0)  # ikinci dusme (t~30) yine alarm verir
+        self.assertGreater(alarmlar[1], 28.0)  # ikinci dusme (t~28) yine alarm verir
 
 
 class YanKamera(unittest.TestCase):
@@ -474,7 +553,7 @@ class TamDongu(unittest.TestCase):
         import time as zaman
         sahne = _sahne(1)
         sahne.kacirma = 0
-        kisi = s.Kisi3B(2.4, 2.4, 10).bekle(1.5).dus("on").bekle(20)
+        kisi = s.Kisi3B(2.4, 2.8, 10).bekle(1.5).dus("on").bekle(20)
         baslangic = [None]
         oda = np.random.default_rng(1).integers(40, 200, (k.YUKSEKLIK, k.GENISLIK, 3),
                                                 dtype=np.uint8)

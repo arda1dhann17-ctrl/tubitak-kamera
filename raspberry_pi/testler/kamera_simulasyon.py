@@ -1,16 +1,16 @@
 # =====================================================================
-#  TAVAN KAMERASI SIMULASYONU (sentetik iskelet verisi)
+#  DUVAR / TAVAN KAMERASI SIMULASYONU (sentetik iskelet verisi)
 #
 #  Gercek kamera olmadan dusme algilamayi denemek icin: insanin 3B
 #  iskeletini (MediaPipe'in 33 noktasindan kullandiklarimiz) olusturur,
-#  tavana monte edilmis, dik asagi bakan kameraya gore 2B'ye izdusurur.
+#  duvara (egik) ya da tavana (dik asagi) takili kameraya gore 2B'ye izdusurur.
 #  Esyalar (masa, dolap) 3B kutu olarak verilir; kameradan gorunmeyen
 #  eklemler "gorunmez" isaretlenir. Cikti, MediaPipe sonucuyla ayni
 #  bicimdedir (pose_landmarks: x, y 0-1 arasi, visibility), boylece ana
 #  programdaki kisileri_al() ve Izleyici dogrudan beslenebilir.
 #
 #  Birimler: metre, saniye. Dunya: X saga, Y asagi (goruntuyle ayni yon),
-#  Z yukari (zemin = 0). Kamera (KAMERA_X, KAMERA_Y, H) noktasinda.
+#  Z yukari (zemin = 0). Kamera (x, y, H) noktasinda.
 # =====================================================================
 
 import math
@@ -284,38 +284,54 @@ def dolap(x0, x1, y0, y1, yukseklik=2.0):
     return Kutu("dolap", x0, x1, y0, y1, 0.0, yukseklik)
 
 
-class TavanKamerasi:
-    """Tavanda, dik asagi bakan igne delikli kamera."""
+class Kamera3B:
+    """Igne delikli kamera. (x, y, yukseklik) noktasinda, +y yonune bakar,
+    goruntunun ortasi yatayin 'egim' derece altina bakar (90 = dik asagi)."""
 
-    def __init__(self, yukseklik=3.0, yatay_aci=90.0, genislik=320, yukseklik_px=240,
-                 x=3.0, y=2.25):
+    def __init__(self, yukseklik=2.6, egim=35.0, yatay_aci=90.0, genislik=320,
+                 yukseklik_px=240, x=3.0, y=-0.6):
         self.H = yukseklik
         self.w, self.h = genislik, yukseklik_px
         self.f = (genislik / 2) / math.tan(math.radians(yatay_aci / 2))
         self.x, self.y = x, y
+        e = math.radians(egim)
+        self.ileri = (0.0, math.cos(e), -math.sin(e))
+        self.sag = (1.0, 0.0, 0.0)
+        self.asagi = (0.0, -math.sin(e), -math.cos(e))
 
     def izdusum(self, p):
-        X, Y, Z = p
-        d = max(self.H - Z, 0.05)
-        return (self.w / 2 + self.f * (X - self.x) / d,
-                self.h / 2 + self.f * (Y - self.y) / d)
+        v = (p[0] - self.x, p[1] - self.y, p[2] - self.H)
+        zc = sum(a * b for a, b in zip(v, self.ileri))
+        if zc < 0.05:
+            return (-1e4, -1e4)  # kameranin arkasinda
+        xc = sum(a * b for a, b in zip(v, self.sag))
+        yc = sum(a * b for a, b in zip(v, self.asagi))
+        return (self.w / 2 + self.f * xc / zc, self.h / 2 + self.f * yc / zc)
 
     def kadrajda(self, u, v):
         return 0 <= u < self.w and 0 <= v < self.h
 
-    def zemin_alani(self):
-        """Kameranin gordugu zemin (x0, x1, y0, y1) metre."""
-        gx = self.w / 2 / self.f * self.H
-        gy = self.h / 2 / self.f * self.H
-        return self.x - gx, self.x + gx, self.y - gy, self.y + gy
+
+def DuvarKamerasi(yukseklik=2.6, egim=35.0, **kw):
+    """Duvarin ust kismina takili, odaya egik bakan kamera (oda y > 0 tarafinda)."""
+    return Kamera3B(yukseklik=yukseklik, egim=egim, **kw)
+
+
+def TavanKamerasi(yukseklik=3.0, x=3.0, y=2.7, **kw):
+    """Tavanda, dik asagi bakan kamera."""
+    return Kamera3B(yukseklik=yukseklik, egim=90.0, x=x, y=y, **kw)
 
 
 class Sahne:
     def __init__(self, kamera=None, esyalar=(), gurultu_px=1.5, kacirma=0.03,
-                 tohum=1):
-        self.kamera = kamera or TavanKamerasi()
+                 tohum=1, gurultu_orani=0.012):
+        # MediaPipe kisiyi once bulup o bolgeyi buyutup isledigi icin eklem hatasi
+        # kisinin goruntudeki boyuyla orantilidir: gurultu = boy x gurultu_orani
+        # (en az gurultu_px / 3). gurultu_px=0 ise hic gurultu yok.
+        self.kamera = kamera or DuvarKamerasi()
         self.esyalar = list(esyalar)
         self.gurultu = gurultu_px
+        self.gurultu_orani = gurultu_orani
         self.kacirma = kacirma
         self.rnd = random.Random(tohum)
 
@@ -331,14 +347,19 @@ class Sahne:
             noktalar = dunyaya(*durum)
             landmarks = [SimpleNamespace(x=0.0, y=0.0, visibility=0.0) for _ in range(33)]
             gorunen = 0
+            izler = [k.izdusum(p) for p in noktalar.values()]
+            boy = max(max(q[1] for q in izler) - min(q[1] for q in izler),
+                      max(q[0] for q in izler) - min(q[0] for q in izler), 1.0)
+            temel = (max(self.gurultu / 3, boy * self.gurultu_orani)
+                     if self.gurultu > 0 else 0.0)
             for i, p in noktalar.items():
                 u, v = k.izdusum(p)
                 ortulu = any(e.kesiyor(p, kamera_noktasi) for e in self.esyalar)
                 icerde = k.kadrajda(u, v)
                 if ortulu or not icerde:
-                    sigma, gor = self.gurultu * 3, 0.15
+                    sigma, gor = temel * 3, 0.15
                 else:
-                    sigma, gor = self.gurultu, 0.9
+                    sigma, gor = temel, 0.9
                     if i in ANA_NOKTALAR:
                         gorunen += 1
                 u += self.rnd.gauss(0, sigma)
